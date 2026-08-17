@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Keystroke Visual Sync Collector</title>
+    <style>
+        body { font-family: monospace; background: #121212; color: #e0e0e0; padding: 20px; }
+        #sync-target {
+            position: fixed; top: 0; right: 0; width: 120px; height: 120px;
+            background-color: #000000; border: 2px solid #333; z-index: 9999;
+        }
+        .flash-active { background-color: #FFFFFF !important; }
+        #type-area { width: 80%; height: 100px; font-size: 18px; margin-top: 20px; background: #222; color: #fff; border: 1px solid #444; }
+        button { padding: 10px 20px; margin-top: 10px; cursor: pointer; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div id="sync-target"></div>
+    <h2>Keystroke Sync Data Collector</h2>
+    <p>キーボードを入力すると右上のマーカーが点灯し、高精度ログが記録されます。</p>
+    <textarea id="type-area" placeholder="ここにタイピングを行ってください..."></textarea><br>
+    <button id="download-btn">ログをJSON出力</button>
+
+    <script>
+        const syncTarget = document.getElementById('sync-target');
+        const typeArea = document.getElementById('type-area');
+        const downloadBtn = document.getElementById('download-btn');
+        const keyLogs = [];
+
+        typeArea.addEventListener('keydown', (e) => {
+            if (e.repeat) return; // 押しっぱなしによる自動リピートイベントをカット
+
+            const eventTime = performance.now();
+            const sysUtc = Date.now();
+
+            // 同期用マーカーを発光
+            syncTarget.classList.add('flash-active');
+
+            keyLogs.push({
+                event: 'keydown',
+                key: e.key,
+                code: e.code,
+                high_res_timestamp_ms: eventTime,
+                utc_timestamp_ms: sysUtc
+            });
+        });
+
+        typeArea.addEventListener('keyup', (e) => {
+            const eventTime = performance.now();
+            const sysUtc = Date.now();
+
+            // 消灯
+            syncTarget.classList.remove('flash-active');
+
+            keyLogs.push({
+                event: 'keyup',
+                key: e.key,
+                code: e.code,
+                high_res_timestamp_ms: eventTime,
+                utc_timestamp_ms: sysUtc
+            });
+        });
+
+        downloadBtn.addEventListener('click', () => {
+            const blob = new Blob([JSON.stringify(keyLogs, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `keystroke_log_${Date.now()}.json`;
+            a.click();
+        });
+    </script>
+</body>
+</html>
