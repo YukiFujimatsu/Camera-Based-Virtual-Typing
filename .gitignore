@@ -126,3 +126,5 @@ app.*.symbols
 *.csv
 *.json
 *.pt
+*.png
+*.pth
