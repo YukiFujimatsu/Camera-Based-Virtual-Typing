@@ -9,7 +9,7 @@ import numpy as np
 # 1. モデル定義 (1D-CNN for Time-Series)
 # -----------------------------------------
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=126, window_len=9):
+    def __init__(self, in_features=378, window_len=9): # 【変更】in_features=378
         super(KeystrokeImpactNet, self).__init__()
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
         self.bn1 = nn.BatchNorm1d(128)
@@ -64,10 +64,12 @@ def train(train_files: list):
     dataset = TensorDataset(X_tensor, y_tensor.unsqueeze(1))
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
     
+    # テンソルから時間窓の長さ(window_len)と特徴量次元数(in_features: 378)を自動取得
     window_len = X_tensor.shape[1] 
+    in_features = X_tensor.shape[2] 
     
-    # 【修正】in_features=63 を 126 に変更
-    model = KeystrokeImpactNet(in_features=126, window_len=window_len)
+    # 【変更】取得した in_features (378) を動的に設定
+    model = KeystrokeImpactNet(in_features=in_features, window_len=window_len)
     
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([5.0]))
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -75,7 +77,7 @@ def train(train_files: list):
     epochs = 50
     model.train()
     
-    print("学習を開始します...")
+    print(f"学習を開始します... (入力次元: {in_features}, 時間窓: {window_len})")
     for epoch in range(epochs):
         epoch_loss = 0.0
         for batch_X, batch_y in dataloader:
