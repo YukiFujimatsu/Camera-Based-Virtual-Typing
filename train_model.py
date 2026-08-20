@@ -9,7 +9,7 @@ import numpy as np
 # 1. モデル定義 (1D-CNN for Time-Series)
 # -----------------------------------------
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=126, window_len=7):
+    def __init__(self, in_features=126, window_len=9):
         super(KeystrokeImpactNet, self).__init__()
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
         self.bn1 = nn.BatchNorm1d(128)
