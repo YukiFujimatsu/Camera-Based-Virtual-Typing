@@ -9,9 +9,8 @@ import numpy as np
 # 1. モデル定義 (1D-CNN for Time-Series)
 # -----------------------------------------
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=63, window_len=7):
+    def __init__(self, in_features=126, window_len=7):
         super(KeystrokeImpactNet, self).__init__()
-        # Conv1dは (Batch, Channels, Length) を受け取るため、in_channels=63
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
         self.bn1 = nn.BatchNorm1d(128)
         self.relu = nn.ReLU()
@@ -20,7 +19,6 @@ class KeystrokeImpactNet(nn.Module):
         self.conv2 = nn.Conv1d(in_channels=128, out_channels=256, kernel_size=3, padding=1)
         self.bn2 = nn.BatchNorm1d(256)
         
-        # pooling後の系列長計算 (7 -> pool(2) -> 3)
         flattened_size = 256 * (window_len // 2)
         
         self.fc1 = nn.Linear(flattened_size, 64)
@@ -28,7 +26,6 @@ class KeystrokeImpactNet(nn.Module):
         self.fc2 = nn.Linear(64, 1)
 
     def forward(self, x):
-        # x shape: (Batch, Seq_Len, Features) -> (Batch, Features, Seq_Len) に変換
         x = x.permute(0, 2, 1)
         
         x = self.conv1(x)
@@ -45,29 +42,33 @@ class KeystrokeImpactNet(nn.Module):
         x = self.relu(x)
         x = self.dropout(x)
         x = self.fc2(x)
-        return x # BCEWithLogitsLossを使うためSigmoidはかけない
+        return x
 
 # -----------------------------------------
 # 2. 学習ループ
 # -----------------------------------------
-def train():
-    # データのロード
-    data1 = torch.load('dataset_001_processed.pt')
-    data2 = torch.load('dataset_002_processed.pt')
+def train(train_files: list):
+    # データのロード（複数ファイルに対応）
+    X_list = []
+    y_list = []
     
-    X_tensor = torch.cat([data1['X'], data2['X']], dim=0)
-    y_tensor = torch.cat([data1['y'], data2['y']], dim=0)
+    print(f"以下のファイルを読み込みます: {train_files}")
+    for file in train_files:
+        data = torch.load(file)
+        X_list.append(data['X'])
+        y_list.append(data['y'])
+        
+    X_tensor = torch.cat(X_list, dim=0)
+    y_tensor = torch.cat(y_list, dim=0)
     
-    # データセットとデータローダーの作成 (本来はTrain/Valに分割すべきですがプロトタイプとして全量学習)
     dataset = TensorDataset(X_tensor, y_tensor.unsqueeze(1))
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
     
-    # タイムウィンドウの長さを取得 (前後3フレームなら計7フレーム)
     window_len = X_tensor.shape[1] 
     
-    model = KeystrokeImpactNet(in_features=63, window_len=window_len)
+    # 【修正】in_features=63 を 126 に変更
+    model = KeystrokeImpactNet(in_features=126, window_len=window_len)
     
-    # 正例(打鍵)は圧倒的に少ないため、pos_weightで重み付け (仮で5.0)
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([5.0]))
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     
@@ -90,8 +91,3 @@ def train():
             
     torch.save(model.state_dict(), 'keystroke_model.pth')
     print("モデルの保存完了: keystroke_model.pth")
-
-if __name__ == "__main__":
-    train()
-
-
