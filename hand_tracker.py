@@ -19,26 +19,18 @@ class HandLandmarkExtractor:
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
         results = self.detector.detect(mp_image)
 
-        # 手が全く検出されなかった場合は None を返す（データセット構築側で42x3のゼロ埋めが行われます）
         if not results.hand_landmarks:
             return None
 
-        # 【変更点】両手分の配列 (42, 3) をゼロ埋めで初期化
-        # 左手を 0~20, 右手を 21~41 のインデックスに割り当て
+        # X座標（手首の位置）でソートして左右を固定
+        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[0].x)
+        
         combined_pts = np.zeros((42, 3))
-
-        # 【変更点】検出された全ての手（最大2つ）をループ処理
-        for idx, hand_landmarks in enumerate(results.hand_landmarks):
-            # 左右の判定を取得 ('Left' または 'Right')
-            handedness = results.handedness[idx][0].category_name
-            
+        for idx, hand_landmarks in enumerate(sorted_hands[:2]):
             pts = np.array([[lm.x, lm.y, lm.z] for lm in hand_landmarks])
             norm_pts = self._normalize_landmarks(pts)
-
-            if handedness == 'Left':
-                combined_pts[0:21] = norm_pts
-            else: # 'Right'
-                combined_pts[21:42] = norm_pts
+            start_idx = idx * 21
+            combined_pts[start_idx : start_idx + 21] = norm_pts
 
         return combined_pts
 
