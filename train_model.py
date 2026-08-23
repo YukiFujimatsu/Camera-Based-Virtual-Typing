@@ -4,7 +4,7 @@ import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
 
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=378, window_len=9):
+    def __init__(self, in_features=378, window_len=13):
         super(KeystrokeImpactNet, self).__init__()
         # 時間方向の分解能を保つため MaxPool1d を除去
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
