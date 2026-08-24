@@ -6,7 +6,6 @@ from torch.utils.data import TensorDataset, DataLoader
 class KeystrokeImpactNet(nn.Module):
     def __init__(self, in_features=378, window_len=13):
         super(KeystrokeImpactNet, self).__init__()
-        # 時間方向の分解能を保つため MaxPool1d を除去
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
         self.bn1 = nn.BatchNorm1d(128)
         self.relu = nn.ReLU()
@@ -14,7 +13,6 @@ class KeystrokeImpactNet(nn.Module):
         self.conv2 = nn.Conv1d(in_channels=128, out_channels=256, kernel_size=3, padding=1)
         self.bn2 = nn.BatchNorm1d(256)
         
-        # プーリングなしのため window_len をそのまま使用
         flattened_size = 256 * window_len
         
         self.fc1 = nn.Linear(flattened_size, 64)
@@ -55,12 +53,14 @@ def train(train_files: list):
     
     model = KeystrokeImpactNet(in_features=in_features, window_len=window_len)
     
-    # 0（非打鍵）と 1（打鍵）の比率から pos_weight を自動算出
-    num_pos = torch.sum(y_tensor == 1).item()
-    num_neg = torch.sum(y_tensor == 0).item()
-    auto_pos_weight = torch.tensor([num_neg / max(num_pos, 1)], dtype=torch.float32)
+    # --- 【修正】ソフトラベルに対応した pos_weight の自動算出 ---
+    # ラベルの「合計値（総量）」で非打鍵と打鍵の比率を算出
+    total_pos = torch.sum(y_tensor).item()
+    total_neg = torch.sum(1.0 - y_tensor).item()
     
-    print(f"正解ラベル比率 -> 打鍵(1): {num_pos} | 非打鍵(0): {num_neg}")
+    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32)
+    
+    print(f"正解ラベル総量 -> 打鍵エリア: {total_pos:.1f} | 非打鍵エリア: {total_neg:.1f}")
     print(f"自動設定された pos_weight: {auto_pos_weight.item():.2f}")
     
     criterion = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
