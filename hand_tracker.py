@@ -9,7 +9,7 @@ class HandLandmarkExtractor:
         base_options = python.BaseOptions(model_asset_path=model_path)
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
-            num_hands=2, # 【変更点】最大2つの手を検出するように変更
+            num_hands=2, 
             min_hand_detection_confidence=0.7
         )
         self.detector = vision.HandLandmarker.create_from_options(options)
@@ -22,8 +22,8 @@ class HandLandmarkExtractor:
         if not results.hand_landmarks:
             return None
 
-        # X座標（手首の位置）でソートして左右を固定
-        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[0].x)
+        # 【変更点1】手首(0)ではなく、常に映っている中指の付け根(9)のX座標で左右の手をソート
+        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[9].x)
         
         combined_pts = np.zeros((42, 3))
         for idx, hand_landmarks in enumerate(sorted_hands[:2]):
@@ -35,10 +35,16 @@ class HandLandmarkExtractor:
         return combined_pts
 
     def _normalize_landmarks(self, pts):
-        wrist = pts[0]
-        middle_finger_mcp = pts[9]
-        translated_pts = pts - wrist
-        scale = np.linalg.norm(middle_finger_mcp - wrist)
+        # 【変更点2】座標の原点を手首(0)から、安定している中指の付け根(9)へ変更
+        origin = pts[9]
+        translated_pts = pts - origin
+        
+        # 【変更点3】スケール基準を「人差し指の付け根(5)から小指の付け根(17)までの距離（手のひらの幅）」に変更
+        # 手首が画面外でも、手のサイズ差を安定して吸収できます
+        index_mcp = pts[5]
+        pinky_mcp = pts[17]
+        scale = np.linalg.norm(pinky_mcp - index_mcp)
+        
         if scale < 1e-6:
             return translated_pts
         return translated_pts / scale
