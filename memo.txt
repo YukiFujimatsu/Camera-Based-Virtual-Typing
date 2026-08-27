@@ -1,0 +1,4 @@
+・テストファイル数修正
+・比較実験
+・Focal Loss の導入
+・1D-ResNet や Self-Attention の導入
