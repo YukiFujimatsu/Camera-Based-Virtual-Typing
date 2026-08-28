@@ -2,3 +2,10 @@
 ・比較実験
 ・Focal Loss の導入
 ・1D-ResNet や Self-Attention の導入
+
+・時間窓
+・ピークの最小間隔
+・突出度
+・外れ値
+
+・データの増幅
