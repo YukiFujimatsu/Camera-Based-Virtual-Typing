@@ -1,6 +1,5 @@
+・Focal Loss の修正
 ・テストファイル数修正
-・Focal Loss の導入
-・1D-ResNet や Self-Attention の導入
 
 ・時間窓
 ・ピークの最小間隔
