@@ -7,6 +7,7 @@ from torch.utils.data import TensorDataset, DataLoader
 # ==========================================
 # 1. Focal Loss の定義
 # ==========================================
+# ソフトラベル対応版 Focal Loss（train_model.py に適用）
 class FocalLoss(nn.Module):
     def __init__(self, alpha=0.25, gamma=2.0, reduction='mean'):
         super(FocalLoss, self).__init__()
@@ -15,15 +16,14 @@ class FocalLoss(nn.Module):
         self.reduction = reduction
 
     def forward(self, inputs, targets):
-        # BCEロジットを計算
+        probs = torch.sigmoid(inputs)
         bce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
-        pt = torch.exp(-bce_loss)  # 予測の確信度
         
-        # 陰性(0)と陽性(1)で重みを切り替える
+        # 正解ラベル(targets) と 予測確率(probs) の距離に応じた重み付け
+        error_factor = torch.abs(targets - probs)
         alpha_t = self.alpha * targets + (1 - self.alpha) * (1 - targets)
         
-        # 確信度が高い（簡単な）サンプルの損失を減衰させる
-        focal_loss = alpha_t * (1 - pt) ** self.gamma * bce_loss
+        focal_loss = alpha_t * (error_factor ** self.gamma) * bce_loss
 
         if self.reduction == 'mean':
             return focal_loss.mean()
