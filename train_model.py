@@ -1,116 +1,46 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
 
 # ==========================================
-# 1. Focal Loss の定義
-# ==========================================
-# ソフトラベル対応版 Focal Loss（train_model.py に適用）
-class FocalLoss(nn.Module):
-    def __init__(self, alpha=0.25, gamma=2.0, reduction='mean'):
-        super(FocalLoss, self).__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.reduction = reduction
-
-    def forward(self, inputs, targets):
-        probs = torch.sigmoid(inputs)
-        bce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
-        
-        # 正解ラベル(targets) と 予測確率(probs) の距離に応じた重み付け
-        error_factor = torch.abs(targets - probs)
-        alpha_t = self.alpha * targets + (1 - self.alpha) * (1 - targets)
-        
-        focal_loss = alpha_t * (error_factor ** self.gamma) * bce_loss
-
-        if self.reduction == 'mean':
-            return focal_loss.mean()
-        elif self.reduction == 'sum':
-            return focal_loss.sum()
-        else:
-            return focal_loss
-
-
-# ==========================================
-# 2. 1D-ResNet 用の残差ブロック (ResBlock)
-# ==========================================
-class ResBlock1D(nn.Module):
-    def __init__(self, in_channels, out_channels, stride=1):
-        super(ResBlock1D, self).__init__()
-        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size=3, padding=1, stride=stride)
-        self.bn1 = nn.BatchNorm1d(out_channels)
-        self.relu = nn.ReLU()
-        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size=3, padding=1)
-        self.bn2 = nn.BatchNorm1d(out_channels)
-
-        # チャネル数や次元が変わる場合のスキップ接続（バイパス）調整
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != out_channels:
-            self.shortcut = nn.Sequential(
-                nn.Conv1d(in_channels, out_channels, kernel_size=1, stride=stride),
-                nn.BatchNorm1d(out_channels)
-            )
-
-    def forward(self, x):
-        residual = self.shortcut(x)
-        out = self.relu(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        out += residual  # 入力をそのまま足し合わせる（残差接続）
-        out = self.relu(out)
-        return out
-
-
-# ==========================================
-# 3. 新しいモデル構造 (1D-ResNet)
+# 元の軽量で素直な 2層 ConvNet モデル
 # ==========================================
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=378, window_len=13, hidden_dim=128):
+    def __init__(self, in_features=378, window_len=13):
         super(KeystrokeImpactNet, self).__init__()
+        self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
+        self.bn1 = nn.BatchNorm1d(128)
+        self.relu = nn.ReLU()
         
-        # 入力層
-        self.in_conv = nn.Sequential(
-            nn.Conv1d(in_features, hidden_dim, kernel_size=3, padding=1),
-            nn.BatchNorm1d(hidden_dim),
-            nn.ReLU()
-        )
+        self.conv2 = nn.Conv1d(in_channels=128, out_channels=256, kernel_size=3, padding=1)
+        self.bn2 = nn.BatchNorm1d(256)
         
-        # 残差ブロックを3層重ねる（時間的な文脈を深く学習）
-        self.layer1 = ResBlock1D(hidden_dim, hidden_dim)
-        self.layer2 = ResBlock1D(hidden_dim, hidden_dim * 2)
-        self.layer3 = ResBlock1D(hidden_dim * 2, hidden_dim * 2)
+        flattened_size = 256 * window_len
         
-        # 時間窓サイズに依存しないプーリング層
-        self.global_pool = nn.AdaptiveAvgPool1d(1)
-        
-        # 最終判定用の全結合層
-        self.fc = nn.Sequential(
-            nn.Linear(hidden_dim * 2, 64),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(64, 1)
-        )
+        self.fc1 = nn.Linear(flattened_size, 64)
+        self.dropout = nn.Dropout(0.3)
+        self.fc2 = nn.Linear(64, 1)
 
     def forward(self, x):
-        # x: (Batch, Time_Window, Features) -> (Batch, Features, Time_Window) へ変換
+        # x: (Batch, Window, Features) -> (Batch, Features, Window)
         x = x.permute(0, 2, 1)
         
-        out = self.in_conv(x)
-        out = self.layer1(out)
-        out = self.layer2(out)
-        out = self.layer3(out)
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.relu(self.bn2(self.conv2(x)))
         
-        out = self.global_pool(out).squeeze(-1) # 時間軸を潰す
-        out = self.fc(out)
-        return out
+        x = x.flatten(1)
+        x = self.fc1(x)
+        x = self.relu(x)
+        x = self.dropout(x)
+        x = self.fc2(x)
+        return x
 
 
 # ==========================================
-# 4. 学習処理
+# 学習処理 (pos_weight による打鍵重視学習)
 # ==========================================
 def train(train_files: list):
-    # 【変更】強制的にCPUを使用するように完全固定
     device = torch.device("cpu")
     print(f"使用デバイス: {device}")
 
@@ -132,21 +62,27 @@ def train(train_files: list):
     window_len = X_tensor.shape[1] 
     in_features = X_tensor.shape[2] 
     
-    # モデルをCPU上に配置
     model = KeystrokeImpactNet(in_features=in_features, window_len=window_len).to(device)
     
-    criterion = FocalLoss(alpha=0.25, gamma=2.0)
+    # --- 打鍵エリアと非打鍵エリアの比率から pos_weight を自動算出 ---
+    total_pos = torch.sum(y_tensor).item()
+    total_neg = torch.sum(1.0 - y_tensor).item()
+    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
+    
+    print(f"正解ラベル総量 -> 打鍵エリア: {total_pos:.1f} | 非打鍵エリア: {total_neg:.1f}")
+    print(f"自動設定された pos_weight: {auto_pos_weight.item():.2f}")
+    
+    # BCEWithLogitsLoss + pos_weight を使用
+    criterion = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     
     epochs = 50
     model.train()
     
     print(f"学習を開始します... (入力次元: {in_features}, 時間窓: {window_len})")
-    print("モデル: 1D-ResNet | 損失関数: Focal Loss | 実行環境: CPU")
     for epoch in range(epochs):
         epoch_loss = 0.0
         for batch_X, batch_y in dataloader:
-            # データをCPUへ転送
             batch_X, batch_y = batch_X.to(device), batch_y.to(device)
 
             optimizer.zero_grad()
