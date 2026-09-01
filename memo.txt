@@ -6,6 +6,8 @@
 
 ・外れ値
 
+・データ拡充
+
 [Done]
 ・Focal Loss
 ・1D-ResNet
