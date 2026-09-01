@@ -4,18 +4,26 @@ import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
 
 # ==========================================
-# 元の軽量で素直な 2層 ConvNet モデル
+# 空洞畳み込み（Dilated Conv）を導入したモデル
 # ==========================================
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=378, window_len=13):
+    def __init__(self, in_features=408, window_len=13):
         super(KeystrokeImpactNet, self).__init__()
-        self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1)
+        
+        # 1層目: 局所的な特徴抽出 (Dilation=1, 受容野=3コマ)
+        self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1, dilation=1)
         self.bn1 = nn.BatchNorm1d(128)
         self.relu = nn.ReLU()
         
-        self.conv2 = nn.Conv1d(in_channels=128, out_channels=256, kernel_size=3, padding=1)
+        # 2層目: 少し広い文脈の抽出 (Dilation=2, 受容野=7コマ)
+        self.conv2 = nn.Conv1d(in_channels=128, out_channels=256, kernel_size=3, padding=2, dilation=2)
         self.bn2 = nn.BatchNorm1d(256)
         
+        # 3層目: 時間窓全体を捉える広い文脈抽出 (Dilation=3, 受容野=13コマ)
+        self.conv3 = nn.Conv1d(in_channels=256, out_channels=256, kernel_size=3, padding=3, dilation=3)
+        self.bn3 = nn.BatchNorm1d(256)
+        
+        # dilation に合わせて padding=dilation と設定することで、出力サイズ(window_len)を維持
         flattened_size = 256 * window_len
         
         self.fc1 = nn.Linear(flattened_size, 64)
@@ -28,6 +36,7 @@ class KeystrokeImpactNet(nn.Module):
         
         x = self.relu(self.bn1(self.conv1(x)))
         x = self.relu(self.bn2(self.conv2(x)))
+        x = self.relu(self.bn3(self.conv3(x)))
         
         x = x.flatten(1)
         x = self.fc1(x)
