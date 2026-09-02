@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
+from torch.optim.lr_scheduler import CosineAnnealingLR  # 【追加】スケジューラのインポート
 
 # ==========================================
 # 空洞畳み込み（Dilated Conv）を導入したモデル
@@ -47,7 +48,7 @@ class KeystrokeImpactNet(nn.Module):
 
 
 # ==========================================
-# 学習処理 (pos_weight による打鍵重視学習)
+# 学習処理 (pos_weight による打鍵重視学習 + LR Scheduler)
 # ==========================================
 def train(train_files: list):
     device = torch.device("cpu")
@@ -86,6 +87,9 @@ def train(train_files: list):
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     
     epochs = 50
+    # 【追加】学習率を 1e-3 から 1e-5 までコサインカーブで減衰させる
+    scheduler = CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    
     model.train()
     
     print(f"学習を開始します... (入力次元: {in_features}, 時間窓: {window_len})")
@@ -101,8 +105,13 @@ def train(train_files: list):
             optimizer.step()
             epoch_loss += loss.item()
             
+        # 【追加】1エポック終了ごとに学習率を更新
+        scheduler.step()
+            
         if (epoch + 1) % 10 == 0:
-            print(f"Epoch {epoch+1:02d}/{epochs} | Loss: {epoch_loss/len(dataloader):.4f}")
+            # 【追加】現在の学習率を取得してログに表示
+            current_lr = scheduler.get_last_lr()[0]
+            print(f"Epoch {epoch+1:02d}/{epochs} | Loss: {epoch_loss/len(dataloader):.4f} | LR: {current_lr:.6f}")
             
     torch.save(model.state_dict(), 'keystroke_model.pth')
     print("モデルの保存完了: keystroke_model.pth")
