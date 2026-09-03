@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>遅延体感テスト</title>
+    <style>
+        body { font-family: sans-serif; padding: 40px; text-align: center; }
+        input { font-size: 20px; padding: 10px; width: 300px; }
+        #display { font-size: 40px; margin-top: 30px; font-weight: bold; color: #333; }
+        .btn-group { margin-bottom: 20px; }
+        button { font-size: 16px; padding: 8px 16px; margin: 0 5px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <h2>入力遅延 体感シミュレーター</h2>
+    <div class="btn-group">
+        <button onclick="setDelay(0)">0ms (遅延なし)</button>
+        <button onclick="setDelay(66)">66ms (非対称窓)</button>
+        <button onclick="setDelay(166)">166ms (60fps前後10コマ)</button>
+        <button onclick="setDelay(333)">333ms (30fps前後10コマ)</button>
+    </div>
+    <p>現在の設定遅延: <span id="current-delay">66</span> ms</p>
+    
+    <input type="text" id="target-input" placeholder="ここを連打・タイピング" autofocus>
+    <div id="display"></div>
+
+    <script>
+        let currentDelay = 66;
+        const inputEl = document.getElementById('target-input');
+        const displayEl = document.getElementById('display');
+        const delayText = document.getElementById('current-delay');
+
+        function setDelay(ms) {
+            currentDelay = ms;
+            delayText.textContent = ms;
+            inputEl.value = '';
+            displayEl.textContent = '';
+            inputEl.focus();
+        }
+
+        inputEl.addEventListener('input', (e) => {
+            const val = e.target.value;
+            // 指定ミリ秒だけ描画を遅らせる
+            setTimeout(() => {
+                displayEl.textContent = val;
+            }, currentDelay);
+        });
+    </script>
+</body>
+</html>
