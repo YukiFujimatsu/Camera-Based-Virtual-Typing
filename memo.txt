@@ -7,6 +7,10 @@
 
 ・データ拡充
 
+
+・モデルの量子化、専用形式への変換
+・MediaPipeの「トラッキングモード」運用
+
 [Done]
 ・Focal Loss
 ・1D-ResNet
