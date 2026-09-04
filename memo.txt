@@ -15,3 +15,4 @@
 ・Focal Loss
 ・1D-ResNet
 ・ロバスト標準化
+・CRNN構造
