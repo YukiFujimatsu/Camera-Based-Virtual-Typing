@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>最短打鍵間隔チェッカー</title>
+    <style>
+        body { font-family: sans-serif; padding: 20px; max-width: 600px; margin: 0 auto; }
+        textarea { width: 100%; height: 100px; font-size: 16px; padding: 10px; margin-bottom: 10px; }
+        .result-box { padding: 15px; background: #f8f9fa; border-radius: 8px; border: 1px solid #dee2e6; }
+        .value { font-size: 24px; font-weight: bold; color: #d32f2f; }
+        button { padding: 8px 16px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <strong>最短打鍵間隔チェッカー</strong>
+    <p>下のテキストエリアで通常通りタイピングを行ってください。最も素早く連続でキーを押した際の間隔を計測します。</p>
+    
+    <textarea id="typeArea" placeholder="ここに入力..."></textarea>
+    <button onclick="resetData()">リセット</button>
+
+    <div class="result-box" style="margin-top: 20px;">
+        <p><strong>最短打鍵間隔:</strong> <span id="minInterval" class="value">---</span> ms</p>
+        <p><strong>30FPS換算:</strong> 約 <span id="frameWindow" class="value">---</span> コマ</p>
+    </div>
+
+    <script>
+        let lastKeyTime = 0;
+        let minInterval = Infinity;
+        const msPerFrame = 1000 / 30; // 30FPSにおける1コマのミリ秒 (約33.33ms)
+
+        document.getElementById('typeArea').addEventListener('keydown', (e) => {
+            const currentTime = performance.now(); // マイクロ秒単位の高精度計測
+
+            if (lastKeyTime !== 0) {
+                const interval = currentTime - lastKeyTime;
+                
+                // 同時押し（0ms）や意図しない極端なノイズを除外（1ms以上を有効とする）
+                if (interval > 1 && interval < minInterval) {
+                    minInterval = interval;
+                    updateDisplay();
+                }
+            }
+            lastKeyTime = currentTime;
+        });
+
+        function updateDisplay() {
+            if (minInterval === Infinity) return;
+            
+            const frameCount = minInterval / msPerFrame;
+            
+            document.getElementById('minInterval').innerText = minInterval.toFixed(2);
+            document.getElementById('frameWindow').innerText = frameCount.toFixed(2);
+        }
+
+        function resetData() {
+            lastKeyTime = 0;
+            minInterval = Infinity;
+            document.getElementById('typeArea').value = '';
+            document.getElementById('minInterval').innerText = '---';
+            document.getElementById('frameWindow').innerText = '---';
+        }
+    </script>
+</body>
+</html>
