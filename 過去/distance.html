@@ -29,18 +29,26 @@
         const msPerFrame = 1000 / 30; // 30FPSにおける1コマのミリ秒 (約33.33ms)
 
         document.getElementById('typeArea').addEventListener('keydown', (e) => {
-            const currentTime = performance.now(); // マイクロ秒単位の高精度計測
+            // キーの長押し（OSのオートリピート）を無視
+            if (e.repeat) return;
+
+            const currentTime = performance.now();
 
             if (lastKeyTime !== 0) {
                 const interval = currentTime - lastKeyTime;
                 
-                // 同時押し（0ms）や意図しない極端なノイズを除外（1ms以上を有効とする）
-                if (interval > 1 && interval < minInterval) {
-                    minInterval = interval;
-                    updateDisplay();
+                // 同時押し（0ms）やノイズ（1ms以下）を除外
+                if (interval > 1) {
+                    if (interval < minInterval) {
+                        minInterval = interval;
+                        updateDisplay();
+                    }
+                    // 有効な打鍵の場合のみ前回時刻を更新（ノイズ時の誤判定を防ぐ）
+                    lastKeyTime = currentTime;
                 }
+            } else {
+                lastKeyTime = currentTime;
             }
-            lastKeyTime = currentTime;
         });
 
         function updateDisplay() {
