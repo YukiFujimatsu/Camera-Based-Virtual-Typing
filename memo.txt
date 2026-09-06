@@ -1,6 +1,4 @@
 [ToDo]
-・時間窓（過去）[6, 8, 10, 12]
-
 ・データ拡充
 
 ・モデルの量子化、専用形式への変換
@@ -13,22 +11,6 @@
 ・ロバスト標準化
 ・CRNN構造
 
-
-thresholds = np.linspace(0.10, 0.80, 15)
-distances = [1, 2, 3]
-prominences = [0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10]
-
-[8]
-最適パラメータ -> Height: 0.20 | Distance: 1 | Prominence: 0.01
-±2フレーム許容 -> Precision: 0.6376 | Recall: 0.7440 | F1-score: 0.6867
-
-[10]
-最適パラメータ -> Height: 0.20 | Distance: 1 | Prominence: 0.03
-±2フレーム許容 -> Precision: 0.6470 | Recall: 0.7390 | F1-score: 0.6900
-
-[12]
-最適パラメータ -> Height: 0.25 | Distance: 3 | Prominence: 0.01
-±2フレーム許容 -> Precision: 0.6377 | Recall: 0.7109 | F1-score: 0.6723
 
 [プロンプト]
 キー押下のタイミング予測は精度が落ち着いたから、気分を変えて押されたキーの判別をやろうと思うよ。今まで作ったものを参考にどのようにやればいいかな？添付ファイルはbuild_dataset.ipynbに読み込ませているcsvファイルで、押されたキーの種類も書かれているよ。
