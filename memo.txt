@@ -14,30 +14,21 @@
 ・CRNN構造
 
 
-    thresholds = np.linspace(0.10, 0.80, 15)
-    distances = [1, 2, 3]
-    prominences = [0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10]
+thresholds = np.linspace(0.10, 0.80, 15)
+distances = [1, 2, 3]
+prominences = [0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10]
 
-[0.6]
-最適パラメータ -> Height: 0.10 | Distance: 1 | Prominence: 0.01
-±2フレーム許容 -> Precision: 0.6214 | Recall: 0.7639 | F1-score: 0.6853
+[8]
+最適パラメータ -> Height: 0.20 | Distance: 1 | Prominence: 0.01
+±2フレーム許容 -> Precision: 0.6376 | Recall: 0.7440 | F1-score: 0.6867
 
-[0.7]
-最適パラメータ -> Height: 0.10 | Distance: 1 | Prominence: 0.01
-±2フレーム許容 -> Precision: 0.6067 | Recall: 0.7606 | F1-score: 0.6750
-
-[0.8]
+[10]
 最適パラメータ -> Height: 0.20 | Distance: 1 | Prominence: 0.03
 ±2フレーム許容 -> Precision: 0.6470 | Recall: 0.7390 | F1-score: 0.6900
 
-[0.9]
-最適パラメータ -> Height: 0.15 | Distance: 1 | Prominence: 0.05
-±2フレーム許容 -> Precision: 0.6227 | Recall: 0.7423 | F1-score: 0.6773
-
-[1.0]
-最適パラメータ -> Height: 0.30 | Distance: 1 | Prominence: 0.01
-±2フレーム許容 -> Precision: 0.5774 | Recall: 0.8244 | F1-score: 0.6791
-
+[12]
+最適パラメータ -> Height: 0.25 | Distance: 3 | Prominence: 0.01
+±2フレーム許容 -> Precision: 0.6377 | Recall: 0.7109 | F1-score: 0.6723
 
 [プロンプト]
 キー押下のタイミング予測は精度が落ち着いたから、気分を変えて押されたキーの判別をやろうと思うよ。今まで作ったものを参考にどのようにやればいいかな？添付ファイルはbuild_dataset.ipynbに読み込ませているcsvファイルで、押されたキーの種類も書かれているよ。
