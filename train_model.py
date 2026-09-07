@@ -4,7 +4,7 @@ import torch.optim as optim
 from torch.utils.data import TensorDataset, DataLoader
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-NUM_KEYS = 44  # build_dataset.py の TARGET_KEYS の数に合わせる
+NUM_KEYS = 52  # build_dataset.py の TARGET_KEYS の数に合わせる
 
 class KeystrokeMultiTaskNet(nn.Module):
     def __init__(self, in_features=408, window_len=13, num_keys=NUM_KEYS):
