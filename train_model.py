@@ -42,7 +42,6 @@ class KeystrokeMultiTaskNet(nn.Module):
 
 def train(train_files: list):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"使用デバイス: {device}")
 
     X_list, y_list, y_key_list = [], [], []
     for file in train_files:
@@ -67,19 +66,21 @@ def train(train_files: list):
     criterion_impact = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
 
     # --- 2. Key予測用の pos_weight の計算 ---
-    # 打鍵が行われているフレーム(y > 0.1)のみで各キーの出現回数をカウント
-    valid_key_mask = y_tensor > 0.1
+    valid_key_mask = batch_y > 0.1 if 'batch_y' in locals() else y_tensor > 0.1
+    # 修正前の環境変数依存を避けるため安全に抽出
+    valid_key_mask = (y_tensor > 0.1).squeeze()
     valid_y_key = y_key_tensor[valid_key_mask]
     
     if len(valid_y_key) > 0:
         key_pos = torch.sum(valid_y_key, dim=0)
         key_neg = len(valid_y_key) - key_pos
-        # 0除算防止のためクランプ
         key_pos_weight = key_neg / torch.clamp(key_pos, min=1.0)
+        
+        # 【重要】重みが巨大になりすぎて勾配爆発するのを防ぐための上限設定
+        key_pos_weight = torch.clamp(key_pos_weight, max=20.0)
     else:
         key_pos_weight = torch.ones(NUM_KEYS)
         
-    # reduction='none' にして、後で要素ごとに重みを掛けられるようにする
     criterion_key = nn.BCEWithLogitsLoss(pos_weight=key_pos_weight.to(device), reduction='none')
     
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -98,21 +99,23 @@ def train(train_files: list):
             loss_impact = criterion_impact(out_impact, batch_y)
             
             # --- Weighted Loss for Key Classification ---
-            mask = (batch_y > 0.1).squeeze()
+            # バッチサイズが1の場合のバグを防ぐため squeeze(-1) を指定
+            mask = (batch_y > 0.1).squeeze(-1) 
+            
             if mask.sum() > 0:
-                # [N, 52] の要素ごとのLossを計算
                 loss_k_unreduced = criterion_key(out_key[mask], batch_y_key[mask])
-                
-                # batch_y (正解の山の高さ) を重みとして掛ける
-                weights = batch_y[mask] # 形: [N, 1]
+                weights = batch_y[mask] 
                 weighted_loss_k = (loss_k_unreduced * weights).mean()
                 
-                # ImpactとKeyのLossを結合 (Keyの分類を少し重視)
                 loss = loss_impact + 1.0 * weighted_loss_k
             else:
                 loss = loss_impact
                 
             loss.backward()
+            
+            # 【重要】勾配クリッピングを追加し、突発的なLossの爆発を抑え込む
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+            
             optimizer.step()
             epoch_loss += loss.item()
            
