@@ -60,12 +60,27 @@ def train(train_files: list):
    
     model = KeystrokeMultiTaskNet(in_features=X_tensor.shape[2], window_len=X_tensor.shape[1]).to(device)
    
+    # --- 1. Impact予測用の pos_weight ---
     total_pos = torch.sum(y_tensor).item()
     total_neg = torch.sum(1.0 - y_tensor).item()
     auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
-   
     criterion_impact = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
-    criterion_key = nn.BCEWithLogitsLoss() # キーもマルチラベル（同時押し）に対応するためBCE
+
+    # --- 2. Key予測用の pos_weight の計算 ---
+    # 打鍵が行われているフレーム(y > 0.1)のみで各キーの出現回数をカウント
+    valid_key_mask = y_tensor > 0.1
+    valid_y_key = y_key_tensor[valid_key_mask]
+    
+    if len(valid_y_key) > 0:
+        key_pos = torch.sum(valid_y_key, dim=0)
+        key_neg = len(valid_y_key) - key_pos
+        # 0除算防止のためクランプ
+        key_pos_weight = key_neg / torch.clamp(key_pos, min=1.0)
+    else:
+        key_pos_weight = torch.ones(NUM_KEYS)
+        
+    # reduction='none' にして、後で要素ごとに重みを掛けられるようにする
+    criterion_key = nn.BCEWithLogitsLoss(pos_weight=key_pos_weight.to(device), reduction='none')
     
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     epochs = 50
@@ -82,11 +97,18 @@ def train(train_files: list):
             
             loss_impact = criterion_impact(out_impact, batch_y)
             
-            # 打鍵が発生しているフレームのみキー判別Lossを計算
+            # --- Weighted Loss for Key Classification ---
             mask = (batch_y > 0.1).squeeze()
             if mask.sum() > 0:
-                loss_key = criterion_key(out_key[mask], batch_y_key[mask])
-                loss = loss_impact + 0.5 * loss_key
+                # [N, 52] の要素ごとのLossを計算
+                loss_k_unreduced = criterion_key(out_key[mask], batch_y_key[mask])
+                
+                # batch_y (正解の山の高さ) を重みとして掛ける
+                weights = batch_y[mask] # 形: [N, 1]
+                weighted_loss_k = (loss_k_unreduced * weights).mean()
+                
+                # ImpactとKeyのLossを結合 (Keyの分類を少し重視)
+                loss = loss_impact + 1.0 * weighted_loss_k
             else:
                 loss = loss_impact
                 
