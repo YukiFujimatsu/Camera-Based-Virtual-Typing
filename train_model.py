@@ -97,15 +97,16 @@ def train(train_files: list):
             loss_impact = criterion_impact(out_impact, batch_y)
             
             # --- Weighted Loss for Key Classification ---
-            mask = (batch_y > 0.1).squeeze(-1) 
+            # 【変更】打鍵の「頂上付近（確信度の高いフレーム）」のみに絞る
+            mask = (batch_y > 0.4).squeeze(-1) 
             
             if mask.sum() > 0:
                 loss_k_unreduced = criterion_key(out_key[mask], batch_y_key[mask])
                 weights = batch_y[mask] 
                 weighted_loss_k = (loss_k_unreduced * weights).mean()
                 
-                # 【変更】Key Loss の影響が強すぎてImpactの山が下がるのを防ぐため、比重を 0.5 に下げる
-                loss = loss_impact + 0.5 * weighted_loss_k
+                # 【変更】厳選された純度の高いフレームのみで学習するため、比重を 1.0 に戻す
+                loss = loss_impact + 1.0 * weighted_loss_k
             else:
                 loss = loss_impact
                 
