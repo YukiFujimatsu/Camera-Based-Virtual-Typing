@@ -66,8 +66,6 @@ def train(train_files: list):
     criterion_impact = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
 
     # --- 2. Key予測用の pos_weight の計算 ---
-    valid_key_mask = batch_y > 0.1 if 'batch_y' in locals() else y_tensor > 0.1
-    # 修正前の環境変数依存を避けるため安全に抽出
     valid_key_mask = (y_tensor > 0.1).squeeze()
     valid_y_key = y_key_tensor[valid_key_mask]
     
@@ -76,8 +74,8 @@ def train(train_files: list):
         key_neg = len(valid_y_key) - key_pos
         key_pos_weight = key_neg / torch.clamp(key_pos, min=1.0)
         
-        # 【重要】重みが巨大になりすぎて勾配爆発するのを防ぐための上限設定
-        key_pos_weight = torch.clamp(key_pos_weight, max=20.0)
+        # 【変更】20.0 は強すぎたため、10.0 に下げて過学習を防ぐ
+        key_pos_weight = torch.clamp(key_pos_weight, max=10.0)
     else:
         key_pos_weight = torch.ones(NUM_KEYS)
         
@@ -99,7 +97,6 @@ def train(train_files: list):
             loss_impact = criterion_impact(out_impact, batch_y)
             
             # --- Weighted Loss for Key Classification ---
-            # バッチサイズが1の場合のバグを防ぐため squeeze(-1) を指定
             mask = (batch_y > 0.1).squeeze(-1) 
             
             if mask.sum() > 0:
@@ -107,7 +104,8 @@ def train(train_files: list):
                 weights = batch_y[mask] 
                 weighted_loss_k = (loss_k_unreduced * weights).mean()
                 
-                loss = loss_impact + 1.0 * weighted_loss_k
+                # 【変更】Key Loss の影響が強すぎてImpactの山が下がるのを防ぐため、比重を 0.5 に下げる
+                loss = loss_impact + 0.5 * weighted_loss_k
             else:
                 loss = loss_impact
                 
