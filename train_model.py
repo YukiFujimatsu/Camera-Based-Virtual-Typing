@@ -62,7 +62,12 @@ def train(train_files: list):
     # --- 1. Impact予測用の pos_weight ---
     total_pos = torch.sum(y_tensor).item()
     total_neg = torch.sum(1.0 - y_tensor).item()
-    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
+    
+    # 【修正】pos_weight が大きすぎるとベースラインが浮くため、係数(0.1)を掛けて抑え込む
+    raw_weight = total_neg / max(total_pos, 1e-5)
+    adjusted_weight = max(1.0, raw_weight * 0.1) 
+    auto_pos_weight = torch.tensor([adjusted_weight], dtype=torch.float32).to(device)
+    
     criterion_impact = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
 
     # --- 2. Key予測用の pos_weight の計算 ---
