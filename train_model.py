@@ -7,7 +7,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 NUM_KEYS = 52  # build_dataset.py の TARGET_KEYS の数に合わせる
 
 class KeystrokeMultiTaskNet(nn.Module):
-    def __init__(self, in_features=408, window_len=13, num_keys=NUM_KEYS):
+    def __init__(self, in_features=408, window_len=13, num_keys=52):
         super(KeystrokeMultiTaskNet, self).__init__()
         self.conv1 = nn.Conv1d(in_features, 128, kernel_size=3, padding=1, dilation=1)
         self.bn1 = nn.BatchNorm1d(128)
@@ -17,23 +17,35 @@ class KeystrokeMultiTaskNet(nn.Module):
         self.conv3 = nn.Conv1d(256, 256, kernel_size=3, padding=3, dilation=3)
         self.bn3 = nn.BatchNorm1d(256)
        
-        flattened_size = 256 * window_len
+        # 【新規】時系列の文脈（押し込みと跳ね返りの流れ）を学習する双方向GRU
+        self.gru = nn.GRU(
+            input_size=256, hidden_size=128, 
+            num_layers=1, batch_first=True, bidirectional=True
+        )
        
-        self.fc_shared = nn.Linear(flattened_size, 128)
+        # Bi-GRUの出力は 128 * 2 = 256次元
+        self.fc_shared = nn.Linear(256, 128)
         self.dropout = nn.Dropout(0.3)
         
-        # マルチタスク出力
         self.fc_impact = nn.Linear(128, 1)
         self.fc_key = nn.Linear(128, num_keys)
 
     def forward(self, x):
+        # 1. 局所的な特徴抽出 (CNN)
         x = x.permute(0, 2, 1)
         x = self.relu(self.bn1(self.conv1(x)))
         x = self.relu(self.bn2(self.conv2(x)))
         x = self.relu(self.bn3(self.conv3(x)))
        
-        x = x.flatten(1)
-        shared_feat = self.relu(self.fc_shared(x))
+        # 2. 時系列の文脈抽出 (GRU)
+        x = x.permute(0, 2, 1) # (Batch, Window, Channels)に戻す
+        gru_out, _ = self.gru(x)
+        
+        # 最後のタイムステップの出力を取得
+        shared_feat = gru_out[:, -1, :]
+        
+        # 3. 分類器
+        shared_feat = self.relu(self.fc_shared(shared_feat))
         shared_feat = self.dropout(shared_feat)
         
         out_impact = self.fc_impact(shared_feat)
