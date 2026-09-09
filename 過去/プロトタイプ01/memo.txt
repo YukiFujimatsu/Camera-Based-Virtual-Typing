@@ -1,0 +1,22 @@
+[ToDo]
+・空間特徴量の追加(反対の手の中指、左手の小指)
+・時系列コンテキスト
+・Focal Loss(キー分類)
+
+・pos_weight(キー判別)ペナルティ値
+・ガウシアン(予測)sigma値
+・キー分類ロス計算（batch_y）
+・比重(train_model.py)
+・減衰係数(pos_weight)
+
+・データ拡充
+
+・モデルの量子化、専用形式への変換
+・MediaPipeの「トラッキングモード」運用
+
+[Done]
+・Focal Loss
+・1D-ResNet
+・ロバスト標準化
+・CRNN構造
+・Bi-GRU
