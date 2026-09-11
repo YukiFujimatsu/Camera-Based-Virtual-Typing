@@ -1,0 +1,149 @@
+import cv2
+import numpy as np
+import pandas as pd
+import os
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+# 共通のキー配列マップ
+KEYMAP = {
+    "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
+    "middle": {0: "a", 1: "s", 2: "d", 3: "f", 4: "g", 5: "h", 6: "j", 7: "k", 8: "l", 9: ";", 10: "enter"},
+    "bottom": {0: "z", 1: "x", 2: "c", 3: "v", 4: "b", 5: "n", 6: "m", 7: ",", 8: ".", 9: "/", 10: "shift"}
+}
+
+def get_ground_truth_keys(csv_path):
+    """NaNを除外し、同時押しを分割して正解キーのリストを取得する"""
+    df_gt = pd.read_csv(csv_path)
+    gt_keys = []
+    impacts = df_gt[(df_gt['is_impact'] == 1) & (df_gt['pressed_key'].notna())]
+    for _, row in impacts.iterrows():
+        key_str = str(row['pressed_key'])
+        if key_str == 'None' or key_str.lower() == 'nan':
+            continue
+        for k in key_str.split("|"):
+            clean_k = k.lower().replace("key", "").strip()
+            if clean_k and clean_k != "none" and clean_k != "nan":
+                gt_keys.append(clean_k)
+    return gt_keys
+
+def align_key_sequences(ref, hyp):
+    """レーベンシュタイン距離を用いた配列アライメント"""
+    n, m = len(ref), len(hyp)
+    dp = np.zeros((n + 1, m + 1), dtype=int)
+    ptr = np.zeros((n + 1, m + 1), dtype=int)
+    
+    for i in range(1, n + 1): dp[i][0] = i; ptr[i][0] = 1
+    for j in range(1, m + 1): dp[0][j] = j; ptr[0][j] = 2
+        
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = 0 if ref[i-1] == hyp[j-1] else 1
+            val_sub = dp[i-1][j-1] + cost
+            val_del = dp[i-1][j] + 1
+            val_ins = dp[i][j-1] + 1
+            min_val = min(val_sub, val_del, val_ins)
+            dp[i][j] = min_val
+            
+            if min_val == val_sub: ptr[i][j] = 0
+            elif min_val == val_del: ptr[i][j] = 1
+            else: ptr[i][j] = 2
+                
+    i, j = n, m
+    alignment = []
+    while i > 0 or j > 0:
+        if ptr[i][j] == 0:
+            status = "Correct" if ref[i-1] == hyp[j-1] else "Substitution"
+            alignment.append((ref[i-1], hyp[j-1], status))
+            i -= 1; j -= 1
+        elif ptr[i][j] == 1:
+            alignment.append((ref[i-1], "NONE", "Deletion"))
+            i -= 1
+        else:
+            alignment.append(("NONE", hyp[j-1], "Insertion"))
+            j -= 1
+    return alignment[::-1]
+
+def draw_hand_skeleton(image, hand_landmarks, width, height):
+    """OpenCVを用いて手のスケルトンを描画する"""
+    HAND_CONNECTIONS = [
+        (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+        (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), 
+        (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)
+    ]
+    points = [(int(lm.x * width), int(lm.y * height)) for lm in hand_landmarks]
+    for start_idx, end_idx in HAND_CONNECTIONS:
+        if start_idx < len(points) and end_idx < len(points):
+            cv2.line(image, points[start_idx], points[end_idx], (0, 255, 0), 2)
+    for p in points:
+        cv2.circle(image, p, 3, (0, 255, 0), -1)
+
+def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task"):
+    """
+    動画とCSVからアンカーY座標とX軸レーン分割を計算する共通処理。
+    戻り値: (anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks)
+    """
+    if not os.path.exists(task_model_path):
+        print(f"エラー: モデル '{task_model_path}' が見つかりません。")
+        return None, None, None, None
+
+    df_gt = pd.read_csv(csv_path)
+    base_options = python.BaseOptions(model_asset_path=task_model_path)
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options, num_hands=2, 
+        min_hand_detection_confidence=0.5, min_tracking_confidence=0.5
+    )
+
+    cap = cv2.VideoCapture(video_path)
+    width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    calib_frames = df_gt[df_gt['is_home_calibration'] == 1]['frame_id'].tolist()
+    if len(calib_frames) > 10:
+        calib_frames = calib_frames[5:-5]
+        
+    all_points = []
+    best_frame_image = None
+    best_frame_landmarks = None
+
+    with vision.HandLandmarker.create_from_options(options) as landmarker:
+        for frame_id in calib_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
+            ret, frame = cap.read()
+            if not ret: continue
+            
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            res = landmarker.detect(mp_image)
+            
+            fps_points = []
+            if res.hand_landmarks:
+                for hl in res.hand_landmarks:
+                    for idx in [8, 12, 16, 20]:
+                        fps_points.append([hl[idx].x * width, hl[idx].y * height])
+                        
+            if len(fps_points) == 8:
+                all_points.append(fps_points)
+                if best_frame_image is None:
+                    best_frame_image = frame.copy()
+                    best_frame_landmarks = res.hand_landmarks
+                    
+    cap.release()
+    if not all_points:
+        return None, None, None, None
+        
+    all_points = np.array(all_points)
+    for i in range(len(all_points)):
+        all_points[i] = all_points[i][all_points[i][:, 0].argsort()]
+        
+    mean_points = all_points.mean(axis=0)
+    anchor_y = int(mean_points[:, 1].mean())
+    
+    # 最小二乗法による等間隔X軸分割
+    sx = np.sort(mean_points[:, 0])
+    k_pos_mirrored = np.array([11, 10, 9, 8, 5, 4, 3, 2])
+    key_pitch, base_x = np.polyfit(k_pos_mirrored, sx, 1)
+
+    bounds = [base_x + (i + 0.5) * key_pitch for i in range(-1, 15)]
+    bounds = sorted(bounds)
+    lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
+    
+    return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
