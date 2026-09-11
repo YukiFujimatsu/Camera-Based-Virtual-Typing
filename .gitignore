@@ -128,3 +128,4 @@ app.*.symbols
 *.pt
 *.png
 *.pth
+*.jpg
