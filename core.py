@@ -141,19 +141,20 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     # 最小二乗法で AキーのX座標(base_x) と 1キー分の幅(key_pitch) を算出
     key_pitch, base_x = np.polyfit(finger_indices, sx, 1)
 
-    # 1. 最初の境界線は、A(0) の中心から左へ「キー2.5個分」進んだ位置
-    # （※これより左はすべてレーン0になるため、結果的にキー約3個分の幅になります）
-    bounds = [base_x - (2.5 * key_pitch)]
+    # 1. 左端の境界（Aキーの左端( -0.5 )からさらに3キー分左）
+    bounds = [base_x - 3.5 * key_pitch]
     
-    # 2. A(0) 〜 ;(9) までの等間隔な境界線を9本引く
-    for i in range(9):
-        boundary_x = base_x + (i + 0.5) * key_pitch
+    # 2. A(0) 〜 ;(9) までの等間隔な境界線を10本引く
+    # (Aの左隣の区切り線 〜 ;の右隣の区切り線)
+    for i in range(10):
+        # i=0 のとき、Aの中心より半分左( -0.5 )の境界線を引く
+        boundary_x = base_x + (i - 0.5) * key_pitch
         bounds.append(boundary_x)
         
-    # 3. 最後の境界線は、;(9) の中心から右へ「キー2.5個分」進んだ位置
-    bounds.append(base_x + 9.0 * key_pitch + (2.5 * key_pitch))
+    # 3. 右端の境界（;キーの右端( 8.5 )からさらに3キー分右）
+    bounds.append(base_x + 11.5 * key_pitch)
     
-    # 画面サイズでクリッピング（画面外を削る）
+    # 画面外にはみ出した場合は画面サイズ (0 〜 width) でクリップする安全ガード
     lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
     
     return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
