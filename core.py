@@ -7,9 +7,9 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 KEYMAP = {
-    "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
-    "middle": {0: "a", 1: "s", 2: "d", 3: "f", 4: "g", 5: "h", 6: "j", 7: "k", 8: "l", 9: ";", 10: "enter"},
-    "bottom": {0: "z", 1: "x", 2: "c", 3: "v", 4: "b", 5: "n", 6: "m", 7: ",", 8: ".", 9: "/", 10: "shift"}
+    "top":    {0: "backspace", 1: "p", 2: "o", 3: "i", 4: "u", 5: "y", 6: "t", 7: "r", 8: "e", 9: "w", 10: "q"},
+    "middle": {0: "enter", 1: ";", 2: "l", 3: "k", 4: "j", 5: "h", 6: "g", 7: "f", 8: "d", 9: "s", 10: "a"},
+    "bottom": {0: "shift", 1: "/", 2: ".", 3: ",", 4: "m", 5: "n", 6: "b", 7: "v", 8: "c", 9: "x", 10: "z"}
 }
 
 def get_ground_truth_keys(csv_path):
