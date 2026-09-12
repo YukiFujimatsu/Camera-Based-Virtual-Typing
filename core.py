@@ -6,7 +6,6 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-# 共通のキー配列マップ
 KEYMAP = {
     "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
     "middle": {0: "a", 1: "s", 2: "d", 3: "f", 4: "g", 5: "h", 6: "j", 7: "k", 8: "l", 9: ";", 10: "enter"},
@@ -14,7 +13,6 @@ KEYMAP = {
 }
 
 def get_ground_truth_keys(csv_path):
-    """NaNを除外し、同時押しを分割して正解キーのリストを取得する"""
     df_gt = pd.read_csv(csv_path)
     gt_keys = []
     impacts = df_gt[(df_gt['is_impact'] == 1) & (df_gt['pressed_key'].notna())]
@@ -29,7 +27,6 @@ def get_ground_truth_keys(csv_path):
     return gt_keys
 
 def align_key_sequences(ref, hyp):
-    """レーベンシュタイン距離を用いた配列アライメント"""
     n, m = len(ref), len(hyp)
     dp = np.zeros((n + 1, m + 1), dtype=int)
     ptr = np.zeros((n + 1, m + 1), dtype=int)
@@ -66,7 +63,6 @@ def align_key_sequences(ref, hyp):
     return alignment[::-1]
 
 def draw_hand_skeleton(image, hand_landmarks, width, height):
-    """OpenCVを用いて手のスケルトンを描画する"""
     HAND_CONNECTIONS = [
         (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
         (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), 
@@ -80,10 +76,6 @@ def draw_hand_skeleton(image, hand_landmarks, width, height):
         cv2.circle(image, p, 3, (0, 255, 0), -1)
 
 def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task"):
-    """
-    動画とCSVからアンカーY座標とX軸レーン分割を計算する共通処理。
-    戻り値: (anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks)
-    """
     if not os.path.exists(task_model_path):
         print(f"エラー: モデル '{task_model_path}' が見つかりません。")
         return None, None, None, None
@@ -137,13 +129,31 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     mean_points = all_points.mean(axis=0)
     anchor_y = int(mean_points[:, 1].mean())
     
-    # 最小二乗法による等間隔X軸分割
+    # =========================================================
+    # 両端のレーンを「キー3個分」のワイドサイズにするX軸分割
+    # =========================================================
     sx = np.sort(mean_points[:, 0])
-    k_pos_mirrored = np.array([11, 10, 9, 8, 5, 4, 3, 2])
-    key_pitch, base_x = np.polyfit(k_pos_mirrored, sx, 1)
+    
+    # 物理キーインデックス (A=0, S=1, D=2, F=3, G=4, H=5, J=6, K=7, L=8, ;=9)
+    # 人間の8本指の対応インデックス (GとHは抜かしている)
+    finger_indices = np.array([0, 1, 2, 3, 6, 7, 8, 9])
+    
+    # 最小二乗法で AキーのX座標(base_x) と 1キー分の幅(key_pitch) を算出
+    key_pitch, base_x = np.polyfit(finger_indices, sx, 1)
 
-    bounds = [base_x + (i + 0.5) * key_pitch for i in range(-1, 15)]
-    bounds = sorted(bounds)
+    # 1. 最初の境界線は、A(0) の中心から左へ「キー2.5個分」進んだ位置
+    # （※これより左はすべてレーン0になるため、結果的にキー約3個分の幅になります）
+    bounds = [base_x - (2.5 * key_pitch)]
+    
+    # 2. A(0) 〜 ;(9) までの等間隔な境界線を9本引く
+    for i in range(9):
+        boundary_x = base_x + (i + 0.5) * key_pitch
+        bounds.append(boundary_x)
+        
+    # 3. 最後の境界線は、;(9) の中心から右へ「キー2.5個分」進んだ位置
+    bounds.append(base_x + 9.0 * key_pitch + (2.5 * key_pitch))
+    
+    # 画面サイズでクリッピング（画面外を削る）
     lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
     
     return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
