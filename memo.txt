@@ -1,22 +1,20 @@
-ROI範囲を上下で分ける
-共有関数をPYファイルにする
-グリッド探索で上限や下限値だった場合の報告
-評価スクリプトで引数にパラメーター
-パラメータ探索スクリプトと評価スクリプトの評価値の違い
-
-アンカーラインを水平じゃなくする
-
-FLOW_THRESH (100)
-SPILL_RATIO (0.03)
-alpha (5)
-cooldown (1)
-
-Farneback係数
-
 レーン別 SPILL_RATIO
 Impact判定の波形ピーク検出
+レーン別ROI範囲
+
+prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0
+0.5, 3, winsize, 3, poly_n, poly_sigma, 0
+a_top_max=60, a_bot_max=30, winsize=13, poly_n=5, poly_sigma=1.2
+    a_top = 40
+    a_bot = 20
+    winsize = 13
+    poly_n = 5
+    poly_sigma = 1.1
+
 肌色抽出
 テキスト補正
+
+アンカーラインを水平じゃなくする
 
 1.
 ・ホームポジションの確認
