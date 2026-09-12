@@ -1,5 +1,6 @@
+絶対値とピーク検出のハイブリッド
+
 レーン別 SPILL_RATIO
-Impact判定の波形ピーク検出
 レーン別ROI範囲
 
 prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0
