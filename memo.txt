@@ -1,24 +1,4 @@
-prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0
-0.5, 3, winsize, 3, poly_n, poly_sigma, 0
-a_top_max=60, a_bot_max=30, winsize=13, poly_n=5, poly_sigma=1.2
-    a_top = 40
-    a_bot = 20
-    winsize = 13
-    poly_n = 5
-    poly_sigma = 1.1
-
-2段階最適化
-第1段階
-オプティカルフロー計算: fb_winsize, fb_poly_n, fb_poly_sigma
-判定しきい値・インターバル: flow_thresh, spill_ratio, cooldown
-固定するパラメータ: weight = 1.0, alpha_top = 35, alpha_bot = 10
-試行数: 100〜150回
-第2段階
-固定するパラメータ:fb_winsize, fb_poly_n, fb_poly_sigma, flow_thresh, spill_ratio, cooldown
-最適化するパラメータ: weight_L0 〜 weight_L10, alpha_top_L0 〜 alpha_top_L10, alpha_bot_L0 〜 alpha_bot_L10
-試行数: 300〜400回
-
-ピーク検出
+添付ファイルをYOLOを用いた形式に変更して。また、30FPSではなく60FPSにして(hand_tracker.py, visualize_tracking.ipynb)
 
 spaseキー
 レーン別 SPILL_RATIO
