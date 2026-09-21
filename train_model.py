@@ -15,9 +15,9 @@ class KeystrokeImpactNet(nn.Module):
         self.conv3 = nn.Conv1d(in_channels=256, out_channels=256, kernel_size=3, padding=3, dilation=3)
         self.bn3 = nn.BatchNorm1d(256)
         
-        self.fc1 = nn.Linear(256 * window_len, 64)
+        self.fc1 = nn.Linear(256 * window_len, 128)
         self.dropout = nn.Dropout(0.3)
-        self.fc_out = nn.Linear(64, 1) # ★1次元に戻す
+        self.fc_out = nn.Linear(128, 1) # ★ 1次元出力
 
     def forward(self, x):
         x = x.permute(0, 2, 1)
@@ -30,7 +30,9 @@ class KeystrokeImpactNet(nn.Module):
         return self.fc_out(x)
 
 def train(train_files: list):
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"使用デバイス: {device}")
+
     X_list, y_list = [], []
     for file in train_files:
         data = torch.load(file)
