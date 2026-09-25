@@ -33,7 +33,7 @@ def train(train_files: list):
     device = torch.device("cpu")
     X_list, y_list = [], []
     for file in train_files:
-        data = torch.load(file)
+        data = torch.load(file, weights_only=False)
         X_list.append(data['X'])
         y_list.append(data['y'])
        
