@@ -7,9 +7,9 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 KEYMAP = {
-    "top":    {0: "backspace", 1: "p", 2: "o", 3: "i", 4: "u", 5: "y", 6: "t", 7: "r", 8: "e", 9: "w", 10: "q"},
-    "middle": {0: "enter", 1: ";", 2: "l", 3: "k", 4: "j", 5: "h", 6: "g", 7: "f", 8: "d", 9: "s", 10: "a"},
-    "bottom": {0: "shift", 1: "/", 2: ".", 3: ",", 4: "m", 5: "n", 6: "b", 7: "v", 8: "c", 9: "x", 10: "z"}
+    "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
+    "middle": {0: "a", 1: "s", 2: "d", 3: "f", 4: "g", 5: "h", 6: "j", 7: "k", 8: "l", 9: ";", 10: "enter"},
+    "bottom": {0: "z", 1: "x", 2: "c", 3: "v", 4: "b", 5: "n", 6: "m", 7: ",", 8: ".", 9: "/", 10: "shift"}
 }
 
 def get_ground_truth_keys(csv_path):
@@ -141,18 +141,17 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     # 最小二乗法で AキーのX座標(base_x) と 1キー分の幅(key_pitch) を算出
     key_pitch, base_x = np.polyfit(finger_indices, sx, 1)
 
-    # 1. 左端の境界（Aキーの左端( -0.5 )からさらに3キー分左）
+    # 1. 左端の境界（Aキーの左端( -0.5 )からさらに3キー分左のワイドサイズ）
     bounds = [base_x - 3.5 * key_pitch]
     
     # 2. A(0) 〜 ;(9) までの等間隔な境界線を10本引く
-    # (Aの左隣の区切り線 〜 ;の右隣の区切り線)
     for i in range(10):
-        # i=0 のとき、Aの中心より半分左( -0.5 )の境界線を引く
+        # i=0 のとき Aの左端( -0.5 )、i=9 のとき ;の左端( 8.5 )
         boundary_x = base_x + (i - 0.5) * key_pitch
         bounds.append(boundary_x)
         
-    # 3. 右端の境界（;キーの右端( 8.5 )からさらに3キー分右）
-    bounds.append(base_x + 11.5 * key_pitch)
+    # 3. 右端の境界（;の右端( 8.5 )から「1キー分」右に伸ばして普通サイズにする）
+    bounds.append(base_x + 9.5 * key_pitch)
     
     # 画面外にはみ出した場合は画面サイズ (0 〜 width) でクリップする安全ガード
     lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
