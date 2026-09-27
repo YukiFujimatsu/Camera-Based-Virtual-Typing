@@ -22,8 +22,8 @@ class HandLandmarkExtractor:
         if not results.hand_landmarks:
             return None
 
-        # 【変更点1】手首(0)ではなく、常に映っている中指の付け根(9)のX座標で左右の手をソート
-        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[9].x)
+        # 手首(0) のX座標で左右をソート
+        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[0].x)
         
         combined_pts = np.zeros((42, 3))
         for idx, hand_landmarks in enumerate(sorted_hands[:2]):
@@ -35,12 +35,11 @@ class HandLandmarkExtractor:
         return combined_pts
 
     def _normalize_landmarks(self, pts):
-        # 【変更点2】座標の原点を手首(0)から、安定している中指の付け根(9)へ変更
-        origin = pts[9]
+        # 原点を手首(0)に戻す
+        origin = pts[0]
         translated_pts = pts - origin
         
-        # 【変更点3】スケール基準を「人差し指の付け根(5)から小指の付け根(17)までの距離（手のひらの幅）」に変更
-        # 手首が画面外でも、手のサイズ差を安定して吸収できます
+        # スケール基準は手のひらの幅 (人差し指の付け根5〜小指の付け根17) を維持
         index_mcp = pts[5]
         pinky_mcp = pts[17]
         scale = np.linalg.norm(pinky_mcp - index_mcp)
