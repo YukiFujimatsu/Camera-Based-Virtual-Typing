@@ -15,10 +15,10 @@ class KeystrokeImpactNet(nn.Module):
         self.conv3 = nn.Conv1d(in_channels=256, out_channels=256, kernel_size=3, padding=3, dilation=3)
         self.bn3 = nn.BatchNorm1d(256)
         
-        # ★ ここを元のサイズ（64）に戻しました
-        self.fc1 = nn.Linear(256 * window_len, 64)
+        self.fc1 = nn.Linear(256 * window_len, 128)
         self.dropout = nn.Dropout(0.3)
-        self.fc_out = nn.Linear(64, 1)
+        # ★ 出力を 3次元 (全体, 左手, 右手) に戻す
+        self.fc_out = nn.Linear(128, 3) 
 
     def forward(self, x):
         x = x.permute(0, 2, 1)
@@ -36,21 +36,25 @@ def train(train_files: list):
 
     X_list, y_list = [], []
     for file in train_files:
-        data = torch.load(file, weights_only=False) # 安全読み込み対応
+        data = torch.load(file, weights_only=False)
         X_list.append(data['X'])
         y_list.append(data['y'])
        
     X_tensor = torch.cat(X_list, dim=0)
     y_tensor = torch.cat(y_list, dim=0)
    
-    dataset = TensorDataset(X_tensor, y_tensor.unsqueeze(1))
+    dataset = TensorDataset(X_tensor, y_tensor)
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
    
     model = KeystrokeImpactNet(in_features=X_tensor.shape[2], window_len=X_tensor.shape[1]).to(device)
    
-    total_pos = torch.sum(y_tensor).item()
-    total_neg = torch.sum(1.0 - y_tensor).item()
-    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
+    # ★ 3つの次元それぞれに pos_weight を計算
+    total_pos = torch.sum(y_tensor, dim=0)
+    total_neg = y_tensor.shape[0] - total_pos
+    total_pos_clipped = torch.clamp(total_pos, min=1.0)
+    auto_pos_weight = (total_neg / total_pos_clipped).to(device)
+   
+    print(f"正解ラベル総量 -> 全体打鍵: {total_pos[0]:.1f} | 左手: {total_pos[1]:.1f} | 右手: {total_pos[2]:.1f}")
    
     criterion = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
