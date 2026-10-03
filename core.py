@@ -148,7 +148,6 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     
     return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
 
-
 # ==============================================================================
 # 最適化と評価で共通使用される推論エンジン（打鍵検知・キー判定ロジック）
 # ==============================================================================
@@ -160,17 +159,20 @@ def detect_keystroke(
     p_cnn_thresh, p_flow_thresh_b,
     p_weights_a, p_alphas_a,
     p_weights_b, p_alphas_b,
-    sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R
+    sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R,
+    prev_w_acts_B, is_cooldown
 ):
     """
-    1フレーム分のハイブリッド打鍵判定とキー特定を行う。（モードA/B/C フェイルセーフ対応）
-    戻り値: (key_str, hit_lane, final_mode) ※打鍵がない場合は (None, -1, None)
+    1フレーム分のハイブリッド打鍵判定とキー特定を行う。
+    ・面積割りを完全廃止し、純粋なFlow総和（Sum）を使用。
+    ・モードBには上昇エッジ（ピーク）検出を適用。
+    戻り値: (key_str, hit_lane, final_mode, 履歴更新用_w_acts_B)
     """
     num_lanes = len(lane_boundaries) - 1
     w_acts_A = np.zeros(num_lanes)
     w_acts_B = np.zeros(num_lanes)
 
-    # 1. 各レーンのアクティベーションを算出
+    # 1. 各レーンのアクティベーションを算出（クールダウン中でも裏で計算する）
     for j in range(num_lanes):
         use_mode_a = is_trk_L if j <= 4 else is_trk_R
         x_s, x_e = lane_boundaries[j], lane_boundaries[j+1]
@@ -187,70 +189,73 @@ def detect_keystroke(
             r_min = max(0, (anchor_y - a_top) - base_y_min)
             r_max = min(flow_y_b.shape[0], (anchor_y + a_bot) - base_y_min)
             lane_flow = flow_y_b[r_min:r_max, x_s:x_e]
-            # モードBのみ面積割りを適用
-            active_area = np.count_nonzero(lane_flow)
-            if active_area > 0:
-                w_acts_B[j] = (np.sum(lane_flow, dtype=np.float32) / np.sqrt(active_area)) * p_weights_b[j]
+            
+            # ★ 面積割りを完全廃止。純粋な総和（Sum）に戻す
+            w_acts_B[j] = np.sum(lane_flow, dtype=np.float32) * p_weights_b[j]
 
     is_hit = False
     hit_lane = -1
     final_mode = None
+    key = None
 
-    # 2. モードA (追跡手) の判定
-    if cnn_is_peak and cnn_score > p_cnn_thresh:
-        sum_act_L = np.sum(w_acts_A[0:5])
-        sum_act_R = np.sum(w_acts_A[5:11])
-        if sum_act_L > sum_act_R:
-            if is_trk_L:  # 左手が追跡できている場合のみ許可
-                is_hit, hit_lane, final_mode = True, int(np.argmax(w_acts_A[0:5])), "A"
-        else:
-            if is_trk_R:  # 右手が追跡できている場合のみ許可
-                hit_lane = 5 + int(np.argmax(w_acts_A[5:11]))
-                is_hit, final_mode = True, "A"
+    # クールダウン中でなければ判定を行う
+    if not is_cooldown:
+        # 2. モードA (追跡手) の判定
+        if cnn_is_peak and cnn_score > p_cnn_thresh:
+            sum_act_L = np.sum(w_acts_A[0:5])
+            sum_act_R = np.sum(w_acts_A[5:11])
+            if sum_act_L > sum_act_R:
+                if is_trk_L:  
+                    is_hit, hit_lane, final_mode = True, int(np.argmax(w_acts_A[0:5])), "A"
+            else:
+                if is_trk_R:  
+                    hit_lane = 5 + int(np.argmax(w_acts_A[5:11]))
+                    is_hit, final_mode = True, "A"
+                    
+        # 3. モードB/C (喪失手・フェイルセーフ) の判定
+        if not is_hit:
+            hit_L, hit_R = False, False
+            lane_L = int(np.argmax(w_acts_B[0:5])) if np.any(w_acts_B[0:5]) else -1
+            lane_R = 5 + int(np.argmax(w_acts_B[5:11])) if np.any(w_acts_B[5:11]) else -1
+            
+            # ★ モードBの上昇エッジ（ピーク）検出
+            if not is_trk_L and lane_L != -1 and w_acts_B[lane_L] > p_flow_thresh_b:
+                if w_acts_B[lane_L] > prev_w_acts_B[lane_L]: 
+                    hit_L = True
+            if not is_trk_R and lane_R != -1 and w_acts_B[lane_R] > p_flow_thresh_b:
+                if w_acts_B[lane_R] > prev_w_acts_B[lane_R]: 
+                    hit_R = True
                 
-    # 3. モードB/C (喪失手・フェイルセーフ) の判定
-    # CNNが反応しなかった、またはCNNが反応したが担当手を見失っていた場合にフォールバック
-    if not is_hit:
-        hit_L, hit_R = False, False
-        lane_L = int(np.argmax(w_acts_B[0:5])) if np.any(w_acts_B[0:5]) else -1
-        lane_R = 5 + int(np.argmax(w_acts_B[5:11])) if np.any(w_acts_B[5:11]) else -1
-        
-        if not is_trk_L and lane_L != -1 and w_acts_B[lane_L] > p_flow_thresh_b:
-            hit_L = True
-        if not is_trk_R and lane_R != -1 and w_acts_B[lane_R] > p_flow_thresh_b:
-            hit_R = True
-            
-        if hit_L and hit_R:
-            is_hit, hit_lane, final_mode = (True, lane_L, "B") if w_acts_B[lane_L] > w_acts_B[lane_R] else (True, lane_R, "B")
-        elif hit_L:
-            is_hit, hit_lane, final_mode = True, lane_L, "B"
-        elif hit_R:
-            is_hit, hit_lane, final_mode = True, lane_R, "B"
+            if hit_L and hit_R:
+                is_hit, hit_lane, final_mode = (True, lane_L, "B") if w_acts_B[lane_L] > w_acts_B[lane_R] else (True, lane_R, "B")
+            elif hit_L:
+                is_hit, hit_lane, final_mode = True, lane_L, "B"
+            elif hit_R:
+                is_hit, hit_lane, final_mode = True, lane_R, "B"
 
-    # 4. 行特定（漏れ率）アルゴリズム
-    if is_hit and hit_lane != -1:
-        w_acts_target = w_acts_A if final_mode == "A" else w_acts_B
-        val = w_acts_target[hit_lane]
-        r_left = (w_acts_target[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
-        r_right = (w_acts_target[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
-        
-        is_left_side = (hit_lane <= 4)
-        sr_top = sr_top_L if is_left_side else sr_top_R
-        sr_bot = sr_bot_L if is_left_side else sr_bot_R
-        sr_mid = sr_mid_L if is_left_side else sr_mid_R
-        
-        if r_left > sr_top and r_left > r_right: row = "top"
-        elif r_right > sr_bot and r_right > r_left: row = "bottom"
-        elif r_left <= sr_mid and r_right <= sr_mid: row = "middle"
-        else:
-            d_top, d_bot, d_mid = abs(r_left - sr_top), abs(r_right - sr_bot), abs(max(r_left, r_right) - sr_mid)
-            min_d = min(d_top, d_bot, d_mid)
-            if min_d == d_top: row = "top"
-            elif min_d == d_bot: row = "bottom"
-            else: row = "middle"
+        # 4. 行特定（漏れ率）アルゴリズム
+        if is_hit and hit_lane != -1:
+            w_acts_target = w_acts_A if final_mode == "A" else w_acts_B
+            val = w_acts_target[hit_lane]
+            r_left = (w_acts_target[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
+            r_right = (w_acts_target[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
             
-        key_idx = 10 - hit_lane
-        key = KEYMAP[row].get(key_idx, "")
-        return key, hit_lane, final_mode
+            is_left_side = (hit_lane <= 4)
+            sr_top = sr_top_L if is_left_side else sr_top_R
+            sr_bot = sr_bot_L if is_left_side else sr_bot_R
+            sr_mid = sr_mid_L if is_left_side else sr_mid_R
+            
+            if r_left > sr_top and r_left > r_right: row = "top"
+            elif r_right > sr_bot and r_right > r_left: row = "bottom"
+            elif r_left <= sr_mid and r_right <= sr_mid: row = "middle"
+            else:
+                d_top, d_bot, d_mid = abs(r_left - sr_top), abs(r_right - sr_bot), abs(max(r_left, r_right) - sr_mid)
+                min_d = min(d_top, d_bot, d_mid)
+                if min_d == d_top: row = "top"
+                elif min_d == d_bot: row = "bottom"
+                else: row = "middle"
+                
+            key_idx = 10 - hit_lane
+            key = KEYMAP[row].get(key_idx, "")
 
-    return None, -1, None
+    return key, hit_lane, final_mode, w_acts_B
