@@ -1,12 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[2]:
-
-
-#!/usr/bin/env python
-# coding: utf-8
-
 import cv2
 import numpy as np
 import pandas as pd
@@ -182,7 +176,6 @@ class HybridBayesianOptimizer:
         min_frames = min(len(self.frames) - 1, len(self.cnn_T))
         num_lanes = len(self.lane_boundaries) - 1
         
-        # 配列化して過去・未来のアクティベーションにアクセスできるようにする
         w_acts_A_all = np.zeros((min_frames, num_lanes))
         w_acts_B_all = np.zeros((min_frames, num_lanes))
         
@@ -203,10 +196,11 @@ class HybridBayesianOptimizer:
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
                     r_max = min(raw_flow_b.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
                     lane_flow = raw_flow_b[i, r_min:r_max, x_s:x_e]
-                    # ★ 面積割りを完全削除し、純粋なSumを使用
+                    
+                    # ★【完全修正】面積割りを一切行わず、純粋なSum（総和）のみを使用する
                     w_acts_B_all[i, j] = np.sum(lane_flow, dtype=np.float32) * lane_weights_b[j]
 
-        # ピーク検出＆打鍵判定ループ
+        # 判定ループ
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames - 1)):
             if cooldown > 0:
                 cooldown -= 1
@@ -214,13 +208,12 @@ class HybridBayesianOptimizer:
                 
             w_acts_A = w_acts_A_all[i]
             w_acts_B_curr = w_acts_B_all[i]
-            w_acts_B_prev = w_acts_B_all[i-1] if i > 0 else np.zeros(num_lanes)
-            w_acts_B_next = w_acts_B_all[i+1]
             
             is_hit = False
             hit_lane = -1
             final_mode = None
             
+            # CNNは滑らかなのでピーク検出維持
             cnn_is_peak = False
             if self.cnn_T[i] > cnn_thresh:
                 val_prev = self.cnn_T[i-1] if i > 0 else 0
@@ -240,19 +233,19 @@ class HybridBayesianOptimizer:
                         hit_lane = 5 + int(np.argmax(w_acts_A[5:11]))
                         is_hit, final_mode = True, "A"
                         
-            # モードB/C判定（★完全版ピーク検出）
+            # モードB/C判定（★ピーク検出なし、シンプルな閾値超え）
             if not is_hit:
                 hit_L, hit_R = False, False
                 lane_L, lane_R = -1, -1
                 
                 if not self.is_trk_L[i]:
-                    valid_L = [j for j in range(5) if w_acts_B_curr[j] > flow_thresh_b and w_acts_B_curr[j] > w_acts_B_prev[j] and w_acts_B_curr[j] >= w_acts_B_next[j]]
+                    valid_L = [j for j in range(5) if w_acts_B_curr[j] > flow_thresh_b]
                     if valid_L:
                         lane_L = max(valid_L, key=lambda j: w_acts_B_curr[j])
                         hit_L = True
                 
                 if not self.is_trk_R[i]:
-                    valid_R = [j for j in range(5, 11) if w_acts_B_curr[j] > flow_thresh_b and w_acts_B_curr[j] > w_acts_B_prev[j] and w_acts_B_curr[j] >= w_acts_B_next[j]]
+                    valid_R = [j for j in range(5, 11) if w_acts_B_curr[j] > flow_thresh_b]
                     if valid_R:
                         lane_R = max(valid_R, key=lambda j: w_acts_B_curr[j])
                         hit_R = True
@@ -319,7 +312,7 @@ def objective_stage2(trial, opt, best_s1):
     poly_n_b = trial.suggest_categorical("fb_poly_n_b", [5, 7])
     poly_sigma_b = trial.suggest_float("fb_poly_sigma_b", 1.1, 1.5, step=0.1) if poly_n_b == 5 else trial.suggest_float("fb_poly_sigma_b", 1.5, 2.0, step=0.1)
     
-    # ★ 面積割りなしに対応して、閾値の探索範囲を大幅に拡大
+    # ★【完全修正】面積割りなしに対応して、Flow総和のスケール（数千〜万）に合わせて探索範囲を拡大
     flow_thresh_b = trial.suggest_float("flow_thresh_b", 100, 15000, log=True)
     cooldown = best_s1["cooldown"]
 
@@ -437,4 +430,3 @@ def run_hybrid_optimization(test_target_num, n_trials_s1=100, n_trials_s2=100, n
 
 if __name__ == "__main__":
     run_hybrid_optimization("999", n_trials_s1=100, n_trials_s2=100, n_trials_s3=300)
-
