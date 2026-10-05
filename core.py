@@ -2,9 +2,14 @@ import cv2
 import numpy as np
 import pandas as pd
 import os
+import gc
+import torch
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
+from train_model import KeystrokeImpactNet
+
+IGNORE_KEYS = {"enter", "backspace", "space", "shift", "capslock", "tab", "ctrl", "alt", "minus"}
 
 KEYMAP = {
     "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
@@ -113,3 +118,229 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
     
     return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
+
+def compute_cer(pred_seq: str, gt_seq: str) -> float:
+    if not gt_seq: return 1.0 if pred_seq else 0.0
+    d = np.zeros((len(pred_seq) + 1, len(gt_seq) + 1), dtype=int)
+    for i in range(len(pred_seq) + 1): d[i][0] = i
+    for j in range(len(gt_seq) + 1): d[0][j] = j
+    for i in range(1, len(pred_seq) + 1):
+        for j in range(1, len(gt_seq) + 1):
+            cost = 0 if pred_seq[i - 1] == gt_seq[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+    return float(d[len(pred_seq)][len(gt_seq)] / max(len(gt_seq), 1))
+
+def compute_timing_f1(pred_frames, gt_frames, tolerance=5):
+    matched_gts, matched_preds = set(), set()
+    for gt in gt_frames:
+        best_pred, min_diff = -1, float('inf')
+        for p in pred_frames:
+            if p in matched_preds: continue
+            diff = abs(p - gt)
+            if diff <= tolerance and diff < min_diff:
+                min_diff, best_pred = diff, p
+        if best_pred != -1:
+            matched_gts.add(gt); matched_preds.add(best_pred)
+            
+    total_gt, total_pred = max(len(gt_frames), 1), max(len(pred_frames), 1)
+    recall, precision = len(matched_gts) / total_gt, len(matched_gts) / total_pred
+    return (2 * precision * recall) / max(precision + recall, 1e-5)
+
+class HybridInferenceEngine:
+    def __init__(self, pt_file_path, video_path, csv_path, cnn_model_path="keystroke_model.pth", max_alpha=80):
+        self.pt_file_path = pt_file_path
+        self.video_path = video_path
+        self.max_alpha = max_alpha  
+        
+        self.anchor_y, self.lane_boundaries, _, _ = calibrate_system(video_path, csv_path, "hand_landmarker.task")
+        self.gt_df = pd.read_csv(csv_path)
+        
+        impact_df = self.gt_df[self.gt_df['is_impact'] == 1]
+        self.all_gt_frames = impact_df['frame_id'].tolist()
+        self.eval_start = min(self.all_gt_frames) if self.all_gt_frames else 0
+        self.eval_end = max(self.all_gt_frames) if self.all_gt_frames else 0
+        
+        eval_df = self.gt_df[(self.gt_df['frame_id'] >= self.eval_start) & (self.gt_df['frame_id'] <= self.eval_end)]
+        filtered_gt = eval_df[~eval_df['pressed_key'].isin(IGNORE_KEYS) & (eval_df['pressed_key'].notna())]
+        self.gt_sequence = "".join(filtered_gt['pressed_key'].astype(str).tolist())
+        self.gt_frames_filtered = filtered_gt[filtered_gt['is_impact'] == 1]['frame_id'].tolist()
+        
+        self.flow_caches = {}
+        self.MAX_CACHE_SIZE = 4 
+        
+        print("\n[1/3] 動画データをメモリに展開中...")
+        cap = cv2.VideoCapture(self.video_path)
+        self.frames = []
+        self.frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.base_y_min = max(0, self.anchor_y - self.max_alpha)
+        self.base_y_max = min(self.frame_height, self.anchor_y + self.max_alpha)
+        
+        while True:
+            ret, frame = cap.read()
+            if not ret: break
+            gray = cv2.cvtColor(frame[self.base_y_min:self.base_y_max, :], cv2.COLOR_BGR2GRAY)
+            self.frames.append(gray)
+        cap.release()
+        
+        print(f"  -> {len(self.frames)} フレームのメモリロード完了。")
+        print("[2/3] CNN特徴量の事前ロードと推論を実行中...")
+        self.cnn_model_path = cnn_model_path
+        
+        self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
+        print("  -> CNNスコアのロード完了。")
+
+        self.gt_seq_mode_b = ""
+        for _, row in filtered_gt.iterrows():
+            f = int(row['frame_id'])
+            key = str(row['pressed_key'])
+            lanes = TOLERANT_LANE_MAP.get(key, [5])
+            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
+            if not ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+                self.gt_seq_mode_b += key
+
+    def _preload_cnn_scores(self, cnn_model_path=None):
+        if cnn_model_path is None: cnn_model_path = self.cnn_model_path
+        data = torch.load(self.pt_file_path, weights_only=False)
+        X_all = data['X_all']
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        past_frames, future_frames = 10, 3
+        window_len = past_frames + future_frames + 1
+        model = KeystrokeImpactNet(in_features=X_all.shape[1], window_len=window_len).to(device)
+        model.load_state_dict(torch.load(cnn_model_path, map_location=device, weights_only=True))
+        model.eval()
+
+        total_frames = len(X_all)
+        cnn_T = np.zeros(total_frames)
+        
+        windows = [X_all[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        if len(windows) > 0:
+            from torch.utils.data import DataLoader, TensorDataset
+            dataset = TensorDataset(torch.stack(windows))
+            loader = DataLoader(dataset, batch_size=256, shuffle=False)
+            all_probs = []
+            with torch.no_grad():
+                for batch in loader:
+                    probs = torch.sigmoid(model(batch[0].to(device))).cpu().numpy()
+                    all_probs.append(probs)
+            cnn_T[past_frames : past_frames + len(np.concatenate(all_probs).flatten())] = np.concatenate(all_probs).flatten()
+
+        is_trk_L = data['valid_L'].numpy()
+        is_trk_R = data['valid_R'].numpy()
+        return cnn_T, is_trk_L, is_trk_R
+
+    def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
+        cache_key = (winsize, poly_n, poly_sigma)
+        if cache_key in self.flow_caches: return self.flow_caches[cache_key]
+        if len(self.flow_caches) >= self.MAX_CACHE_SIZE:
+            self.flow_caches.pop(next(iter(self.flow_caches)))
+            gc.collect()
+        num_frames = len(self.frames) - 1
+        height, width = self.frames[0].shape
+        raw_flow = np.zeros((num_frames, height, width), dtype=np.float16)
+        prev_gray = self.frames[0]
+        for i in range(num_frames):
+            curr_gray = self.frames[i+1]
+            flow = cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, 0.5, 3, winsize, 3, poly_n, poly_sigma, 0)
+            f_y = flow[..., 1]; f_y[f_y < 1.0] = 0
+            raw_flow[i] = f_y
+            prev_gray = curr_gray
+        self.flow_caches[cache_key] = raw_flow
+        return raw_flow
+
+    def simulate_detection(self, winsize_a, poly_n_a, poly_sigma_a, winsize_b, poly_n_b, poly_sigma_b, 
+                           cnn_thresh, flow_thresh_b, 
+                           sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R,
+                           cooldown_frames, 
+                           lane_weights_a, lane_alphas_a, lane_weights_b, lane_alphas_b,
+                           mode_focus="hybrid"):
+        
+        raw_flow_a = self.get_or_build_raw_flow(winsize_a, poly_n_a, poly_sigma_a) if mode_focus in ["A", "hybrid"] else None
+        raw_flow_b = self.get_or_build_raw_flow(winsize_b, poly_n_b, poly_sigma_b) if mode_focus in ["B", "hybrid"] else None
+        
+        pred_list, cooldown = [], 0
+        min_frames = min(len(self.frames) - 1, len(self.cnn_T))
+        num_lanes = len(self.lane_boundaries) - 1
+        
+        w_acts_all = np.zeros((min_frames, num_lanes))
+        for i in range(min_frames):
+            for j in range(num_lanes):
+                use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
+                
+                if use_mode_a and raw_flow_a is not None:
+                    a_top, a_bot = lane_alphas_a[j]["top"], lane_alphas_a[j]["bottom"]
+                    r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
+                    r_max = min(raw_flow_a.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    w_acts_all[i, j] = np.sum(raw_flow_a[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_a[j]
+                    
+                elif not use_mode_a and raw_flow_b is not None:
+                    a_top, a_bot = lane_alphas_b[j]["top"], lane_alphas_b[j]["bottom"]
+                    r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
+                    r_max = min(raw_flow_b.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    w_acts_all[i, j] = np.sum(raw_flow_b[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_b[j]
+
+        for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
+            if cooldown > 0:
+                cooldown -= 1
+                continue
+                
+            w_acts = w_acts_all[i]
+            sum_act_L = np.sum(w_acts[0:5])
+            sum_act_R = np.sum(w_acts[5:11])
+            hit_L, hit_R = False, False
+            lane_L, lane_R = -1, -1
+            mode_L, mode_R = None, None
+
+            is_cnn_hit = self.cnn_T[i] > cnn_thresh
+
+            if is_cnn_hit and mode_focus in ["A", "hybrid"]:
+                if sum_act_L > sum_act_R and self.is_trk_L[i]:
+                    lane_L = int(np.argmax(w_acts[0:5]))
+                    if w_acts[lane_L] > 10.0: hit_L, mode_L = True, "A"
+                elif sum_act_R >= sum_act_L and self.is_trk_R[i]:
+                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
+                    if w_acts[lane_R] > 10.0: hit_R, mode_R = True, "A"
+
+            if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
+                if not self.is_trk_L[i]:
+                    lane_L = int(np.argmax(w_acts[0:5]))
+                    if w_acts[lane_L] > flow_thresh_b: hit_L, mode_L = True, "B"
+                if not self.is_trk_R[i]:
+                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
+                    if w_acts[lane_R] > flow_thresh_b: hit_R, mode_R = True, "B"
+
+            is_hit = False
+            if hit_L and hit_R:
+                is_hit, hit_lane, hit_mode = (True, lane_L, mode_L) if w_acts[lane_L] > w_acts[lane_R] else (True, lane_R, mode_R)
+            elif hit_L: is_hit, hit_lane, hit_mode = True, lane_L, mode_L
+            elif hit_R: is_hit, hit_lane, hit_mode = True, lane_R, mode_R
+
+            if is_hit and hit_lane != -1:
+                val = w_acts[hit_lane]
+                r_left = (w_acts[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
+                r_right = (w_acts[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
+                
+                is_left_side = (hit_lane <= 4)
+                sr_top = sr_top_L if is_left_side else sr_top_R
+                sr_bot = sr_bot_L if is_left_side else sr_bot_R
+                sr_mid = sr_mid_L if is_left_side else sr_mid_R
+                
+                if r_left > sr_top and r_left > r_right: row = "top"
+                elif r_right > sr_bot and r_right > r_left: row = "bottom"
+                elif r_left <= sr_mid and r_right <= sr_mid: row = "middle"
+                else:
+                    d_top, d_bot, d_mid = abs(r_left - sr_top), abs(r_right - sr_bot), abs(max(r_left, r_right) - sr_mid)
+                    min_d = min(d_top, d_bot, d_mid)
+                    if min_d == d_top: row = "top"
+                    elif min_d == d_bot: row = "bottom"
+                    else: row = "middle"
+                    
+                key_idx = 10 - hit_lane
+                key = KEYMAP[row].get(key_idx, "")
+                if key and key not in IGNORE_KEYS:
+                    pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": hit_mode})
+                    cooldown = cooldown_frames
+
+        return pred_list
