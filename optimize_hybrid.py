@@ -70,16 +70,6 @@ class HybridBayesianOptimizer:
         self.gt_sequence = "".join(filtered_gt['pressed_key'].astype(str).tolist())
         self.gt_frames_filtered = filtered_gt[filtered_gt['is_impact'] == 1]['frame_id'].tolist()
         
-        self.gt_seq_mode_b = ""
-        for _, row in filtered_gt.iterrows():
-            f = int(row['frame_id'])
-            key = str(row['pressed_key'])
-            lanes = core.TOLERANT_LANE_MAP.get(key, [5])
-            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-            # モードBのGT生成（追跡できていない時）
-            if not ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
-                self.gt_seq_mode_b += key
-        
         self.flow_caches = {}
         self.MAX_CACHE_SIZE = 4 
         
@@ -100,8 +90,21 @@ class HybridBayesianOptimizer:
         print(f"  -> {len(self.frames)} フレームのメモリロード完了。")
         print("[2/3] CNN特徴量の事前ロードと推論を実行中...")
         self.cnn_model_path = cnn_model_path
+        
+        # ★修正箇所: is_trk データを先にロードする
         self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
+
+        # ★修正箇所: ロードされた is_trk を使ってシーケンスを生成する
+        self.gt_seq_mode_b = ""
+        for _, row in filtered_gt.iterrows():
+            f = int(row['frame_id'])
+            key = str(row['pressed_key'])
+            lanes = core.TOLERANT_LANE_MAP.get(key, [5])
+            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
+            # モードBのGT生成（追跡できていない時）
+            if not ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+                self.gt_seq_mode_b += key
 
     def _preload_cnn_scores(self, cnn_model_path=None):
         if cnn_model_path is None: cnn_model_path = self.cnn_model_path
@@ -167,7 +170,6 @@ class HybridBayesianOptimizer:
         min_frames = min(len(self.frames) - 1, len(self.cnn_T))
         num_lanes = len(self.lane_boundaries) - 1
         
-        # ★ 面積割りなし・純粋Sumの事前計算（ピーク検出なし、即発火用）
         w_acts_all = np.zeros((min_frames, num_lanes))
         for i in range(min_frames):
             for j in range(num_lanes):
@@ -187,7 +189,6 @@ class HybridBayesianOptimizer:
                     x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
                     w_acts_all[i, j] = np.sum(raw_flow_b[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_b[j]
 
-        # 判定ループ
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             if cooldown > 0:
                 cooldown -= 1
@@ -200,10 +201,8 @@ class HybridBayesianOptimizer:
             lane_L, lane_R = -1, -1
             mode_L, mode_R = None, None
 
-            # ピーク検出なし！閾値を超えたら即発火
             is_cnn_hit = self.cnn_T[i] > cnn_thresh
 
-            # ★ CNNとFlowの完全排他 ＆ 左右排他 ＆ 安全弁
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
                 if sum_act_L > sum_act_R and self.is_trk_L[i]:
                     lane_L = int(np.argmax(w_acts[0:5]))
@@ -260,7 +259,7 @@ def objective_stage1(trial, opt):
     poly_sigma_a = trial.suggest_float("fb_poly_sigma_a", 1.1, 1.5, step=0.1) if poly_n_a == 5 else trial.suggest_float("fb_poly_sigma_a", 1.5, 2.0, step=0.1)
     
     cnn_thresh = trial.suggest_float("cnn_thresh", 0.3, 0.95)
-    cooldown = trial.suggest_int("cooldown", 10, 30)
+    cooldown = trial.suggest_int("cooldown", 5, 20)
 
     num_lanes = len(opt.lane_boundaries) - 1
     l_weights = [1.0] * num_lanes
@@ -280,7 +279,6 @@ def objective_stage2(trial, opt, best_s1):
     poly_n_b = trial.suggest_categorical("fb_poly_n_b", [5, 7])
     poly_sigma_b = trial.suggest_float("fb_poly_sigma_b", 1.1, 1.5, step=0.1) if poly_n_b == 5 else trial.suggest_float("fb_poly_sigma_b", 1.5, 2.0, step=0.1)
     
-    # 面積割りなしのため、閾値は高めに探索
     flow_thresh_b = trial.suggest_float("flow_thresh_b", 100, 15000, log=True)
     cooldown = best_s1["cooldown"]
 
