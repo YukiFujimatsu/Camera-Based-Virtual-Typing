@@ -70,8 +70,15 @@ class HybridBayesianOptimizer:
         self.gt_sequence = "".join(filtered_gt['pressed_key'].astype(str).tolist())
         self.gt_frames_filtered = filtered_gt[filtered_gt['is_impact'] == 1]['frame_id'].tolist()
         
-        self.gt_seq_mode_a = ""
         self.gt_seq_mode_b = ""
+        for _, row in filtered_gt.iterrows():
+            f = int(row['frame_id'])
+            key = str(row['pressed_key'])
+            lanes = core.TOLERANT_LANE_MAP.get(key, [5])
+            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
+            # モードBのGT生成（追跡できていない時）
+            if not ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+                self.gt_seq_mode_b += key
         
         self.flow_caches = {}
         self.MAX_CACHE_SIZE = 4 
@@ -92,22 +99,8 @@ class HybridBayesianOptimizer:
         
         print(f"  -> {len(self.frames)} フレームのメモリロード完了。")
         print("[2/3] CNN特徴量の事前ロードと推論を実行中...")
-        
         self.cnn_model_path = cnn_model_path
         self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
-        
-        for _, row in filtered_gt.iterrows():
-            f = int(row['frame_id'])
-            key = str(row['pressed_key'])
-            lanes = core.TOLERANT_LANE_MAP.get(key, [5])
-            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-            
-            is_mode_a = (side == "L" and self.is_trk_R[f]) or (side == "R" and self.is_trk_L[f])
-            if is_mode_a:
-                self.gt_seq_mode_a += key
-            else:
-                self.gt_seq_mode_b += key
-                
         print("  -> CNNスコアのロード完了。")
 
     def _preload_cnn_scores(self, cnn_model_path=None):
@@ -135,12 +128,10 @@ class HybridBayesianOptimizer:
                 for batch in loader:
                     probs = torch.sigmoid(model(batch[0].to(device))).cpu().numpy()
                     all_probs.append(probs)
-            all_probs = np.concatenate(all_probs, axis=0).flatten()
-            cnn_T[past_frames : past_frames + len(all_probs)] = all_probs
+            cnn_T[past_frames : past_frames + len(np.concatenate(all_probs).flatten())] = np.concatenate(all_probs).flatten()
 
         is_trk_L = data['valid_L'].numpy()
         is_trk_R = data['valid_R'].numpy()
-        
         return cnn_T, is_trk_L, is_trk_R
 
     def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
@@ -176,91 +167,69 @@ class HybridBayesianOptimizer:
         min_frames = min(len(self.frames) - 1, len(self.cnn_T))
         num_lanes = len(self.lane_boundaries) - 1
         
-        w_acts_A_all = np.zeros((min_frames, num_lanes))
-        w_acts_B_all = np.zeros((min_frames, num_lanes))
-        
+        # ★ 面積割りなし・純粋Sumの事前計算（ピーク検出なし、即発火用）
+        w_acts_all = np.zeros((min_frames, num_lanes))
         for i in range(min_frames):
             for j in range(num_lanes):
                 use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
-                x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
                 
                 if use_mode_a and raw_flow_a is not None:
                     a_top, a_bot = lane_alphas_a[j]["top"], lane_alphas_a[j]["bottom"]
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
                     r_max = min(raw_flow_a.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
-                    lane_flow = raw_flow_a[i, r_min:r_max, x_s:x_e]
-                    w_acts_A_all[i, j] = np.sum(lane_flow, dtype=np.float32) * lane_weights_a[j]
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    w_acts_all[i, j] = np.sum(raw_flow_a[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_a[j]
                     
                 elif not use_mode_a and raw_flow_b is not None:
                     a_top, a_bot = lane_alphas_b[j]["top"], lane_alphas_b[j]["bottom"]
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
                     r_max = min(raw_flow_b.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
-                    lane_flow = raw_flow_b[i, r_min:r_max, x_s:x_e]
-                    
-                    # ★【完全修正】面積割りを一切行わず、純粋なSum（総和）のみを使用する
-                    w_acts_B_all[i, j] = np.sum(lane_flow, dtype=np.float32) * lane_weights_b[j]
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    w_acts_all[i, j] = np.sum(raw_flow_b[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_b[j]
 
         # 判定ループ
-        for i in range(self.eval_start, min(self.eval_end + 1, min_frames - 1)):
+        for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             if cooldown > 0:
                 cooldown -= 1
                 continue
                 
-            w_acts_A = w_acts_A_all[i]
-            w_acts_B_curr = w_acts_B_all[i]
-            
-            is_hit = False
-            hit_lane = -1
-            final_mode = None
-            
-            # CNNは滑らかなのでピーク検出維持
-            cnn_is_peak = False
-            if self.cnn_T[i] > cnn_thresh:
-                val_prev = self.cnn_T[i-1] if i > 0 else 0
-                val_next = self.cnn_T[i+1]
-                if self.cnn_T[i] > val_prev and self.cnn_T[i] >= val_next:
-                    cnn_is_peak = True
+            w_acts = w_acts_all[i]
+            sum_act_L = np.sum(w_acts[0:5])
+            sum_act_R = np.sum(w_acts[5:11])
+            hit_L, hit_R = False, False
+            lane_L, lane_R = -1, -1
+            mode_L, mode_R = None, None
 
-            # モードA判定
-            if cnn_is_peak:
-                sum_act_L = np.sum(w_acts_A[0:5])
-                sum_act_R = np.sum(w_acts_A[5:11])
-                if sum_act_L > sum_act_R:
-                    if self.is_trk_L[i]:
-                        is_hit, hit_lane, final_mode = True, int(np.argmax(w_acts_A[0:5])), "A"
-                else:
-                    if self.is_trk_R[i]:
-                        hit_lane = 5 + int(np.argmax(w_acts_A[5:11]))
-                        is_hit, final_mode = True, "A"
-                        
-            # モードB/C判定（★ピーク検出なし、シンプルな閾値超え）
-            if not is_hit:
-                hit_L, hit_R = False, False
-                lane_L, lane_R = -1, -1
-                
+            # ピーク検出なし！閾値を超えたら即発火
+            is_cnn_hit = self.cnn_T[i] > cnn_thresh
+
+            # ★ CNNとFlowの完全排他 ＆ 左右排他 ＆ 安全弁
+            if is_cnn_hit and mode_focus in ["A", "hybrid"]:
+                if sum_act_L > sum_act_R and self.is_trk_L[i]:
+                    lane_L = int(np.argmax(w_acts[0:5]))
+                    if w_acts[lane_L] > 10.0: hit_L, mode_L = True, "A"
+                elif sum_act_R >= sum_act_L and self.is_trk_R[i]:
+                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
+                    if w_acts[lane_R] > 10.0: hit_R, mode_R = True, "A"
+
+            if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
                 if not self.is_trk_L[i]:
-                    valid_L = [j for j in range(5) if w_acts_B_curr[j] > flow_thresh_b]
-                    if valid_L:
-                        lane_L = max(valid_L, key=lambda j: w_acts_B_curr[j])
-                        hit_L = True
-                
+                    lane_L = int(np.argmax(w_acts[0:5]))
+                    if w_acts[lane_L] > flow_thresh_b: hit_L, mode_L = True, "B"
                 if not self.is_trk_R[i]:
-                    valid_R = [j for j in range(5, 11) if w_acts_B_curr[j] > flow_thresh_b]
-                    if valid_R:
-                        lane_R = max(valid_R, key=lambda j: w_acts_B_curr[j])
-                        hit_R = True
-                        
-                if hit_L and hit_R:
-                    is_hit, hit_lane, final_mode = (True, lane_L, "B") if w_acts_B_curr[lane_L] > w_acts_B_curr[lane_R] else (True, lane_R, "B")
-                elif hit_L: is_hit, hit_lane, final_mode = True, lane_L, "B"
-                elif hit_R: is_hit, hit_lane, final_mode = True, lane_R, "B"
+                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
+                    if w_acts[lane_R] > flow_thresh_b: hit_R, mode_R = True, "B"
 
-            # 行（キー）判定
+            is_hit = False
+            if hit_L and hit_R:
+                is_hit, hit_lane, hit_mode = (True, lane_L, mode_L) if w_acts[lane_L] > w_acts[lane_R] else (True, lane_R, mode_R)
+            elif hit_L: is_hit, hit_lane, hit_mode = True, lane_L, mode_L
+            elif hit_R: is_hit, hit_lane, hit_mode = True, lane_R, mode_R
+
             if is_hit and hit_lane != -1:
-                w_acts_target = w_acts_A if final_mode == "A" else w_acts_B_curr
-                val = w_acts_target[hit_lane]
-                r_left = (w_acts_target[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
-                r_right = (w_acts_target[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
+                val = w_acts[hit_lane]
+                r_left = (w_acts[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
+                r_right = (w_acts[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
                 
                 is_left_side = (hit_lane <= 4)
                 sr_top = sr_top_L if is_left_side else sr_top_R
@@ -279,10 +248,9 @@ class HybridBayesianOptimizer:
                     
                 key_idx = 10 - hit_lane
                 key = core.KEYMAP[row].get(key_idx, "")
-                if key:
+                if key and key not in IGNORE_KEYS:
+                    pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": hit_mode})
                     cooldown = cooldown_frames
-                    if key not in IGNORE_KEYS:
-                        pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": final_mode})
 
         return pred_list
 
@@ -292,7 +260,7 @@ def objective_stage1(trial, opt):
     poly_sigma_a = trial.suggest_float("fb_poly_sigma_a", 1.1, 1.5, step=0.1) if poly_n_a == 5 else trial.suggest_float("fb_poly_sigma_a", 1.5, 2.0, step=0.1)
     
     cnn_thresh = trial.suggest_float("cnn_thresh", 0.3, 0.95)
-    cooldown = trial.suggest_int("cooldown", 5, 25)
+    cooldown = trial.suggest_int("cooldown", 10, 30)
 
     num_lanes = len(opt.lane_boundaries) - 1
     l_weights = [1.0] * num_lanes
@@ -305,14 +273,14 @@ def objective_stage1(trial, opt):
                                       mode_focus="A")
     
     pred_frames = [p["frame"] for p in pred_list]
-    return 1.0 - compute_timing_f1(pred_frames, opt.all_gt_frames, tolerance=5)
+    return 1.0 - compute_timing_f1(pred_frames, opt.gt_frames_filtered, tolerance=5)
 
 def objective_stage2(trial, opt, best_s1):
     winsize_b = trial.suggest_categorical("fb_winsize_b", [11, 13, 15, 17])
     poly_n_b = trial.suggest_categorical("fb_poly_n_b", [5, 7])
     poly_sigma_b = trial.suggest_float("fb_poly_sigma_b", 1.1, 1.5, step=0.1) if poly_n_b == 5 else trial.suggest_float("fb_poly_sigma_b", 1.5, 2.0, step=0.1)
     
-    # ★【完全修正】面積割りなしに対応して、Flow総和のスケール（数千〜万）に合わせて探索範囲を拡大
+    # 面積割りなしのため、閾値は高めに探索
     flow_thresh_b = trial.suggest_float("flow_thresh_b", 100, 15000, log=True)
     cooldown = best_s1["cooldown"]
 

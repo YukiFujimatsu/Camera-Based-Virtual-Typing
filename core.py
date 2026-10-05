@@ -64,80 +64,52 @@ def align_key_sequences(ref, hyp):
             j -= 1
     return alignment[::-1]
 
-def draw_hand_skeleton(image, hand_landmarks, width, height):
-    HAND_CONNECTIONS = [
-        (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
-        (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), 
-        (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)
-    ]
-    points = [(int(lm.x * width), int(lm.y * height)) for lm in hand_landmarks]
-    for start_idx, end_idx in HAND_CONNECTIONS:
-        if start_idx < len(points) and end_idx < len(points):
-            cv2.line(image, points[start_idx], points[end_idx], (0, 255, 0), 2)
-    for p in points:
-        cv2.circle(image, p, 3, (0, 255, 0), -1)
-
 def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task"):
-    if not os.path.exists(task_model_path):
-        return None, None, None, None
-
+    if not os.path.exists(task_model_path): return None, None, None, None
     df_gt = pd.read_csv(csv_path)
     base_options = python.BaseOptions(model_asset_path=task_model_path)
     options = vision.HandLandmarkerOptions(
         base_options=base_options, num_hands=2, 
         min_hand_detection_confidence=0.5, min_tracking_confidence=0.5
     )
-
     cap = cv2.VideoCapture(video_path)
     width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     calib_frames = df_gt[df_gt['is_home_calibration'] == 1]['frame_id'].tolist()
-    if len(calib_frames) > 10:
-        calib_frames = calib_frames[5:-5]
-        
+    if len(calib_frames) > 10: calib_frames = calib_frames[5:-5]
     all_points = []
-    best_frame_image = None
-    best_frame_landmarks = None
+    best_frame_image, best_frame_landmarks = None, None
 
     with vision.HandLandmarker.create_from_options(options) as landmarker:
         for frame_id in calib_frames:
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
             ret, frame = cap.read()
             if not ret: continue
-            
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             res = landmarker.detect(mp_image)
-            
             fps_points = []
             if res.hand_landmarks:
                 for hl in res.hand_landmarks:
                     for idx in [8, 12, 16, 20]:
                         fps_points.append([hl[idx].x * width, hl[idx].y * height])
-                        
             if len(fps_points) == 8:
                 all_points.append(fps_points)
                 if best_frame_image is None:
                     best_frame_image = frame.copy()
                     best_frame_landmarks = res.hand_landmarks
-                    
     cap.release()
-    if not all_points:
-        return None, None, None, None
-        
+    if not all_points: return None, None, None, None
     all_points = np.array(all_points)
     for i in range(len(all_points)):
         all_points[i] = all_points[i][all_points[i][:, 0].argsort()]
-        
     mean_points = all_points.mean(axis=0)
     anchor_y = int(mean_points[:, 1].mean())
-    
     sx = np.sort(mean_points[:, 0])
     finger_indices = np.array([0, 1, 2, 3, 6, 7, 8, 9])
     key_pitch, base_x = np.polyfit(finger_indices, sx, 1)
 
     bounds = [base_x - 3.5 * key_pitch]
-    for i in range(10):
-        bounds.append(base_x + (i - 0.5) * key_pitch)
+    for i in range(10): bounds.append(base_x + (i - 0.5) * key_pitch)
     bounds.append(base_x + 9.5 * key_pitch)
-    
     lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
+    
     return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks
