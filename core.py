@@ -189,7 +189,8 @@ class HybridInferenceEngine:
         self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
 
-        self.gt_seq_mode_a = ""
+        # Stage 1 のF1最適化用の正解フレームリストと、Stage 2用の正解文字列を生成
+        self.gt_frames_mode_a = []
         self.gt_seq_mode_b = ""
         for _, row in filtered_gt.iterrows():
             f = int(row['frame_id'])
@@ -197,7 +198,7 @@ class HybridInferenceEngine:
             lanes = TOLERANT_LANE_MAP.get(key, [5])
             side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
             if f < len(self.cnn_T) and ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
-                self.gt_seq_mode_a += key
+                self.gt_frames_mode_a.append(f)
             else:
                 self.gt_seq_mode_b += key
 
