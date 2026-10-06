@@ -189,13 +189,16 @@ class HybridInferenceEngine:
         self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
 
+        self.gt_seq_mode_a = ""
         self.gt_seq_mode_b = ""
         for _, row in filtered_gt.iterrows():
             f = int(row['frame_id'])
             key = str(row['pressed_key'])
             lanes = TOLERANT_LANE_MAP.get(key, [5])
             side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-            if not ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+            if f < len(self.cnn_T) and ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+                self.gt_seq_mode_a += key
+            else:
                 self.gt_seq_mode_b += key
 
     def _preload_cnn_scores(self, cnn_model_path=None):
@@ -293,16 +296,34 @@ class HybridInferenceEngine:
             lane_L, lane_R = -1, -1
             mode_L, mode_R = None, None
 
-            is_cnn_hit = self.cnn_T[i] > cnn_thresh
+            # ピーク検出によるCNN打鍵感知
+            is_cnn_hit = False
+            if self.cnn_T[i] > cnn_thresh:
+                val_prev = self.cnn_T[i-1] if i > 0 else 0
+                val_next = self.cnn_T[i+1] if i < len(self.cnn_T)-1 else 0
+                if self.cnn_T[i] >= val_prev and self.cnn_T[i] > val_next:
+                    is_cnn_hit = True
 
+            # モードA判定（フローの足切りなし。必ず打鍵判定する）
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                if sum_act_L > sum_act_R and self.is_trk_L[i]:
+                can_L = self.is_trk_L[i]
+                can_R = self.is_trk_R[i]
+                
+                if can_L and can_R:
+                    if sum_act_L > sum_act_R:
+                        hit_L, mode_L = True, "A"
+                        lane_L = int(np.argmax(w_acts[0:5]))
+                    else:
+                        hit_R, mode_R = True, "A"
+                        lane_R = 5 + int(np.argmax(w_acts[5:11]))
+                elif can_L:
+                    hit_L, mode_L = True, "A"
                     lane_L = int(np.argmax(w_acts[0:5]))
-                    if w_acts[lane_L] > 10.0: hit_L, mode_L = True, "A"
-                elif sum_act_R >= sum_act_L and self.is_trk_R[i]:
+                elif can_R:
+                    hit_R, mode_R = True, "A"
                     lane_R = 5 + int(np.argmax(w_acts[5:11]))
-                    if w_acts[lane_R] > 10.0: hit_R, mode_R = True, "A"
 
+            # モードB判定（CNN非ヒット時の片手/両手喪失時、フロー閾値超えで判定）
             if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
                 if not self.is_trk_L[i]:
                     lane_L = int(np.argmax(w_acts[0:5]))
