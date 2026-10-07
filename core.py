@@ -189,15 +189,19 @@ class HybridInferenceEngine:
         self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
 
-        # Stage 1 のF1最適化用の正解フレームリストと、Stage 2用の正解文字列を生成
+        # 対面・ミラー映像（左手が画面右側）を考慮した正解データの分割
         self.gt_frames_mode_a = []
         self.gt_seq_mode_b = ""
         for _, row in filtered_gt.iterrows():
             f = int(row['frame_id'])
             key = str(row['pressed_key'])
             lanes = TOLERANT_LANE_MAP.get(key, [5])
-            side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-            if f < len(self.cnn_T) and ((side == "L" and self.is_trk_L[f]) or (side == "R" and self.is_trk_R[f])):
+            
+            # 物理キーのサイド: Q側ならL, P側ならR
+            phys_side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
+            
+            # 映像上では、物理L(左手)は画面右側(=is_trk_R)、物理R(右手)は画面左側(=is_trk_L)
+            if f < len(self.cnn_T) and ((phys_side == "L" and self.is_trk_R[f]) or (phys_side == "R" and self.is_trk_L[f])):
                 self.gt_frames_mode_a.append(f)
             else:
                 self.gt_seq_mode_b += key
@@ -259,8 +263,9 @@ class HybridInferenceEngine:
                            lane_weights_a, lane_alphas_a, lane_weights_b, lane_alphas_b,
                            mode_focus="hybrid"):
         
-        raw_flow_a = self.get_or_build_raw_flow(winsize_a, poly_n_a, poly_sigma_a) if mode_focus in ["A", "hybrid"] else None
-        raw_flow_b = self.get_or_build_raw_flow(winsize_b, poly_n_b, poly_sigma_b) if mode_focus in ["B", "hybrid"] else None
+        # モードAとBのフローは両方計算（またはキャッシュから取得）しておく
+        raw_flow_a = self.get_or_build_raw_flow(winsize_a, poly_n_a, poly_sigma_a)
+        raw_flow_b = self.get_or_build_raw_flow(winsize_b, poly_n_b, poly_sigma_b)
         
         pred_list, cooldown = [], 0
         min_frames = min(len(self.frames) - 1, len(self.cnn_T))
@@ -269,6 +274,7 @@ class HybridInferenceEngine:
         w_acts_all = np.zeros((min_frames, num_lanes))
         for i in range(min_frames):
             for j in range(num_lanes):
+                # 画面左側 (j <= 4) を押すのは右手（is_trk_L）
                 use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
                 
                 if use_mode_a and raw_flow_a is not None:
@@ -291,12 +297,7 @@ class HybridInferenceEngine:
                 continue
                 
             w_acts = w_acts_all[i]
-            sum_act_L = np.sum(w_acts[0:5])
-            sum_act_R = np.sum(w_acts[5:11])
-            hit_L, hit_R = False, False
-            lane_L, lane_R = -1, -1
-            mode_L, mode_R = None, None
-
+            
             # ピーク検出によるCNN打鍵感知
             is_cnn_hit = False
             if self.cnn_T[i] > cnn_thresh:
@@ -305,39 +306,51 @@ class HybridInferenceEngine:
                 if self.cnn_T[i] >= val_prev and self.cnn_T[i] > val_next:
                     is_cnn_hit = True
 
-            # モードA判定（フローの足切りなし。必ず打鍵判定する）
-            if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                can_L = self.is_trk_L[i]
-                can_R = self.is_trk_R[i]
-                
-                if can_L and can_R:
-                    if sum_act_L > sum_act_R:
-                        hit_L, mode_L = True, "A"
-                        lane_L = int(np.argmax(w_acts[0:5]))
-                    else:
-                        hit_R, mode_R = True, "A"
-                        lane_R = 5 + int(np.argmax(w_acts[5:11]))
-                elif can_L:
-                    hit_L, mode_L = True, "A"
-                    lane_L = int(np.argmax(w_acts[0:5]))
-                elif can_R:
-                    hit_R, mode_R = True, "A"
-                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
+            hit_left_screen = False
+            hit_right_screen = False
+            lane_left_screen = -1
+            lane_right_screen = -1
+            mode_left = None
+            mode_right = None
 
-            # モードB判定（CNN非ヒット時の片手/両手喪失時、フロー閾値超えで判定）
-            if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
-                if not self.is_trk_L[i]:
-                    lane_L = int(np.argmax(w_acts[0:5]))
-                    if w_acts[lane_L] > flow_thresh_b: hit_L, mode_L = True, "B"
-                if not self.is_trk_R[i]:
-                    lane_R = 5 + int(np.argmax(w_acts[5:11]))
-                    if w_acts[lane_R] > flow_thresh_b: hit_R, mode_R = True, "B"
+            # --- 画面左側 (物理右手, is_trk_L) の判定 ---
+            if self.is_trk_L[i]:
+                if is_cnn_hit:
+                    lane_left_screen = int(np.argmax(w_acts[0:5]))
+                    hit_left_screen = True
+                    mode_left = "A"
+            else:
+                lane_left_screen = int(np.argmax(w_acts[0:5]))
+                if w_acts[lane_left_screen] > flow_thresh_b:
+                    hit_left_screen = True
+                    mode_left = "B"
 
+            # --- 画面右側 (物理左手, is_trk_R) の判定 ---
+            if self.is_trk_R[i]:
+                if is_cnn_hit:
+                    lane_right_screen = 5 + int(np.argmax(w_acts[5:11]))
+                    hit_right_screen = True
+                    mode_right = "A"
+            else:
+                lane_right_screen = 5 + int(np.argmax(w_acts[5:11]))
+                if w_acts[lane_right_screen] > flow_thresh_b:
+                    hit_right_screen = True
+                    mode_right = "B"
+
+            # 両方ヒットした場合の競合解決
             is_hit = False
-            if hit_L and hit_R:
-                is_hit, hit_lane, hit_mode = (True, lane_L, mode_L) if w_acts[lane_L] > w_acts[lane_R] else (True, lane_R, mode_R)
-            elif hit_L: is_hit, hit_lane, hit_mode = True, lane_L, mode_L
-            elif hit_R: is_hit, hit_lane, hit_mode = True, lane_R, mode_R
+            hit_lane = -1
+            hit_mode = None
+
+            if hit_left_screen and hit_right_screen:
+                if w_acts[lane_left_screen] > w_acts[lane_right_screen]:
+                    is_hit, hit_lane, hit_mode = True, lane_left_screen, mode_left
+                else:
+                    is_hit, hit_lane, hit_mode = True, lane_right_screen, mode_right
+            elif hit_left_screen:
+                is_hit, hit_lane, hit_mode = True, lane_left_screen, mode_left
+            elif hit_right_screen:
+                is_hit, hit_lane, hit_mode = True, lane_right_screen, mode_right
 
             if is_hit and hit_lane != -1:
                 val = w_acts[hit_lane]
@@ -362,7 +375,9 @@ class HybridInferenceEngine:
                 key_idx = 10 - hit_lane
                 key = KEYMAP[row].get(key_idx, "")
                 if key and key not in IGNORE_KEYS:
-                    pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": hit_mode})
+                    # Stage 2など特定のモード専念時でも、内部で打鍵判定は処理させクールダウンを発動させる
+                    if mode_focus == "hybrid" or hit_mode == mode_focus:
+                        pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": hit_mode})
                     cooldown = cooldown_frames
 
         return pred_list
