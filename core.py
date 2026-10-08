@@ -232,8 +232,6 @@ class HybridInferenceEngine:
 
         is_trk_L = data['valid_L'].numpy()
         is_trk_R = data['valid_R'].numpy()
-        
-        # 指示に従い平滑化処理を削除し、生の出力をそのまま使用
         return cnn_T, is_trk_L, is_trk_R
 
     def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
@@ -294,10 +292,15 @@ class HybridInferenceEngine:
                 continue
                 
             w_acts = w_acts_all[i]
+            sum_act_L = np.sum(w_acts[0:5])
+            sum_act_R = np.sum(w_acts[5:11])
             
-            # ピーク検出によるCNN打鍵感知 (モードA用)
+            # CNNが閾値を超えているか（モードAの判定可能期間）
+            cnn_active = self.cnn_T[i] > cnn_thresh
+            
+            # CNNのピーク検出（打鍵タイミング）
             is_cnn_hit = False
-            if self.cnn_T[i] > cnn_thresh:
+            if cnn_active:
                 val_prev = self.cnn_T[i-1] if i > 0 else 0
                 val_next = self.cnn_T[i+1] if i < len(self.cnn_T)-1 else 0
                 if self.cnn_T[i] >= val_prev and self.cnn_T[i] > val_next:
@@ -305,45 +308,60 @@ class HybridInferenceEngine:
 
             hit_left_screen = False
             hit_right_screen = False
-            lane_left_screen = int(np.argmax(w_acts[0:5]))
-            lane_right_screen = 5 + int(np.argmax(w_acts[5:11]))
+            lane_left_screen = -1
+            lane_right_screen = -1
             mode_left = None
             mode_right = None
 
-            def is_flow_peak(lane):
-                val = w_acts_all[i, lane]
-                if val <= flow_thresh_b: return False
-                val_prev = w_acts_all[i-1, lane] if i > 0 else 0
-                val_next = w_acts_all[i+1, lane] if i < min_frames - 1 else 0
-                return val >= val_prev and val > val_next
-
             # --- 画面左側 (物理右手, is_trk_L) の判定 ---
             if self.is_trk_L[i]:
-                if is_cnn_hit:
+                # トラッキングできている手は「モードA」
+                if is_cnn_hit and sum_act_L > 10.0:
+                    lane_left_screen = int(np.argmax(w_acts[0:5]))
                     hit_left_screen = True
                     mode_left = "A"
             else:
-                if is_flow_peak(lane_left_screen) and mode_focus in ["B", "hybrid"]:
-                    hit_left_screen = True
-                    mode_left = "B"
+                # トラッキングできていない手は「モードB」
+                # 【重要】モードAが判定可能(cnn_active)な期間は、モードBの発火をストップする
+                if not cnn_active:
+                    lane_c = int(np.argmax(w_acts[0:5]))
+                    if w_acts[lane_c] > flow_thresh_b:
+                        v_curr = w_acts[lane_c]
+                        v_prev = w_acts_all[i-1, lane_c] if i > 0 else 0
+                        v_next = w_acts_all[i+1, lane_c] if i < min_frames - 1 else 0
+                        if v_curr >= v_prev and v_curr > v_next:
+                            lane_left_screen = lane_c
+                            hit_left_screen = True
+                            mode_left = "B"
 
             # --- 画面右側 (物理左手, is_trk_R) の判定 ---
             if self.is_trk_R[i]:
-                if is_cnn_hit:
+                # トラッキングできている手は「モードA」
+                if is_cnn_hit and sum_act_R > 10.0:
+                    lane_right_screen = 5 + int(np.argmax(w_acts[5:11]))
                     hit_right_screen = True
                     mode_right = "A"
             else:
-                if is_flow_peak(lane_right_screen) and mode_focus in ["B", "hybrid"]:
-                    hit_right_screen = True
-                    mode_right = "B"
+                # トラッキングできていない手は「モードB」
+                # 【重要】モードAが判定可能(cnn_active)な期間は、モードBの発火をストップする
+                if not cnn_active:
+                    lane_c = 5 + int(np.argmax(w_acts[5:11]))
+                    if w_acts[lane_c] > flow_thresh_b:
+                        v_curr = w_acts[lane_c]
+                        v_prev = w_acts_all[i-1, lane_c] if i > 0 else 0
+                        v_next = w_acts_all[i+1, lane_c] if i < min_frames - 1 else 0
+                        if v_curr >= v_prev and v_curr > v_next:
+                            lane_right_screen = lane_c
+                            hit_right_screen = True
+                            mode_right = "B"
 
-            # 両方ヒットした場合の競合解決
+            # 競合解決：両手がヒットした場合、手全体の動き量（sum_act）で勝敗を決める
             is_hit = False
             hit_lane = -1
             hit_mode = None
 
             if hit_left_screen and hit_right_screen:
-                if w_acts[lane_left_screen] > w_acts[lane_right_screen]:
+                if sum_act_L > sum_act_R:
                     is_hit, hit_lane, hit_mode = True, lane_left_screen, mode_left
                 else:
                     is_hit, hit_lane, hit_mode = True, lane_right_screen, mode_right
