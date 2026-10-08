@@ -267,10 +267,9 @@ class HybridInferenceEngine:
         min_frames = min(len(self.frames) - 1, len(self.cnn_T))
         num_lanes = len(self.lane_boundaries) - 1
         
-        w_acts_A = np.zeros((min_frames, num_lanes))
-        w_acts_B = np.zeros((min_frames, num_lanes))
+        w_acts_all_A = np.zeros((min_frames, num_lanes))
+        w_acts_all_B = np.zeros((min_frames, num_lanes))
         
-        # フロー値の面積割り（ノイズキャンセル）を復活
         for i in range(min_frames):
             for j in range(num_lanes):
                 use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
@@ -280,95 +279,94 @@ class HybridInferenceEngine:
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
                     r_max = min(raw_flow_a.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
                     x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
-                    lane_flow = raw_flow_a[i, r_min:r_max, x_s:x_e]
-                    active_area = np.count_nonzero(lane_flow)
-                    if active_area > 0:
-                        w_acts_A[i, j] = (np.sum(lane_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_a[j]
+                    # 面積割りを削除し、純粋なフローの合計値にする
+                    w_acts_all_A[i, j] = np.sum(raw_flow_a[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_a[j]
                     
                 elif not use_mode_a and raw_flow_b is not None:
                     a_top, a_bot = lane_alphas_b[j]["top"], lane_alphas_b[j]["bottom"]
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
                     r_max = min(raw_flow_b.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
                     x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
-                    lane_flow = raw_flow_b[i, r_min:r_max, x_s:x_e]
-                    active_area = np.count_nonzero(lane_flow)
-                    if active_area > 0:
-                        w_acts_B[i, j] = (np.sum(lane_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_b[j]
+                    # 面積割りを削除し、純粋なフローの合計値にする
+                    w_acts_all_B[i, j] = np.sum(raw_flow_b[i, r_min:r_max, x_s:x_e], dtype=np.float32) * lane_weights_b[j]
 
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             if cooldown > 0:
                 cooldown -= 1
                 continue
                 
-            acts_A = w_acts_A[i]
-            acts_B = w_acts_B[i]
+            acts_A = w_acts_all_A[i]
+            acts_B = w_acts_all_B[i]
             
-            # CNNのピーク検出（打鍵タイミング）
+            # 1. 左右それぞれの「手全体の動き量（合計フロー値）」を取得
+            sum_act_L = np.sum(acts_A[0:5]) if self.is_trk_L[i] else np.sum(acts_B[0:5])
+            sum_act_R = np.sum(acts_A[5:11]) if self.is_trk_R[i] else np.sum(acts_B[5:11])
+
+            # 2. 合計フロー値で勝者を決定
+            winner_side = "L" if sum_act_L > sum_act_R else "R"
+
+            # 勝った手の中で一番フローが強いレーンを特定
+            if winner_side == "L":
+                hit_lane_candidate = int(np.argmax(acts_A[0:5])) if self.is_trk_L[i] else int(np.argmax(acts_B[0:5]))
+            else:
+                hit_lane_candidate = 5 + int(np.argmax(acts_A[5:11])) if self.is_trk_R[i] else 5 + int(np.argmax(acts_B[5:11]))
+
+            # 3. CNNのピーク検出（打鍵タイミング）
+            cnn_active = self.cnn_T[i] > cnn_thresh
             is_cnn_hit = False
-            if self.cnn_T[i] > cnn_thresh:
+            if cnn_active:
                 val_prev = self.cnn_T[i-1] if i > 0 else 0
                 val_next = self.cnn_T[i+1] if i < len(self.cnn_T)-1 else 0
                 if self.cnn_T[i] >= val_prev and self.cnn_T[i] > val_next:
                     is_cnn_hit = True
 
+            # 4. モードBのピーク検出関数
+            def is_flow_peak_B(lane):
+                val = w_acts_all_B[i, lane]
+                if val <= flow_thresh_b: return False
+                val_prev = w_acts_all_B[i-1, lane] if i > 0 else 0
+                val_next = w_acts_all_B[i+1, lane] if i < min_frames - 1 else 0
+                return val >= val_prev and val > val_next
+
             is_hit = False
             hit_lane = -1
-            final_mode = None
+            hit_mode = None
 
-            # 過去の強力なアルゴリズム復活：
-            # まず左右のフローを比較して、どちらの手が動いたのか（勝者）を決める。
-            # 勝った手がトラッキングロストしていれば、CNNの判定をキャンセルしモードBに譲る。
-            if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                sum_act_L = np.sum(acts_A[0:5])
-                sum_act_R = np.sum(acts_A[5:11])
-                
-                if sum_act_L > sum_act_R:
-                    if self.is_trk_L[i]:
-                        is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:5])), "A"
-                    else:
-                        is_cnn_hit = False  # 左手で見失っているなら、CNN判定をキャンセルしてモードBに譲渡
+            # 5. 譲り合い判定ロジック
+            if winner_side == "L":
+                if self.is_trk_L[i]:
+                    # 左手(勝者)がトラッキングできている -> モードA
+                    if is_cnn_hit:
+                        is_hit = True
+                        hit_lane = hit_lane_candidate
+                        hit_mode = "A"
                 else:
-                    if self.is_trk_R[i]:
-                        hit_lane = 5 + int(np.argmax(acts_A[5:11]))
-                        is_hit, final_mode = True, "A"
-                    else:
-                        is_cnn_hit = False  # 右手で見失っているなら、CNN判定をキャンセルしてモードBに譲渡
-
-            # モードBの判定（CNNが見逃した、または担当する手が見失われて譲渡された場合のみ）
-            if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
-                hit_L, hit_R = False, False
-                lane_L, lane_R = -1, -1
-                
-                # モードBもピーク検出（余韻による暴走防止）
-                def is_flow_peak_B(lane):
-                    val = w_acts_B[i, lane]
-                    if val <= flow_thresh_b: return False
-                    val_prev = w_acts_B[i-1, lane] if i > 0 else 0
-                    val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
-                    return val >= val_prev and val > val_next
-
-                if not self.is_trk_L[i]:
-                    lane_c = int(np.argmax(acts_B[0:5]))
-                    if is_flow_peak_B(lane_c):
-                        lane_L = lane_c
-                        hit_L = True
-                
-                if not self.is_trk_R[i]:
-                    lane_c = 5 + int(np.argmax(acts_B[5:11]))
-                    if is_flow_peak_B(lane_c):
-                        lane_R = lane_c
-                        hit_R = True
-                
-                if hit_L and hit_R:
-                    is_hit, hit_lane, final_mode = (True, lane_L, "B") if acts_B[lane_L] > acts_B[lane_R] else (True, lane_R, "B")
-                elif hit_L: is_hit, hit_lane, final_mode = True, lane_L, "B"
-                elif hit_R: is_hit, hit_lane, final_mode = True, lane_R, "B"
+                    # 左手(勝者)がトラッキングできていない -> モードB
+                    # CNNの反応はキャンセルされ、モードBに判定を譲る
+                    if is_flow_peak_B(hit_lane_candidate):
+                        is_hit = True
+                        hit_lane = hit_lane_candidate
+                        hit_mode = "B"
+            else:
+                if self.is_trk_R[i]:
+                    # 右手(勝者)がトラッキングできている -> モードA
+                    if is_cnn_hit:
+                        is_hit = True
+                        hit_lane = hit_lane_candidate
+                        hit_mode = "A"
+                else:
+                    # 右手(勝者)がトラッキングできていない -> モードB
+                    # CNNの反応はキャンセルされ、モードBに判定を譲る
+                    if is_flow_peak_B(hit_lane_candidate):
+                        is_hit = True
+                        hit_lane = hit_lane_candidate
+                        hit_mode = "B"
 
             if is_hit and hit_lane != -1:
-                w_acts_target = acts_A if final_mode == "A" else acts_B
+                w_acts_target = acts_A if hit_mode == "A" else acts_B
                 val = w_acts_target[hit_lane]
-                r_left = (w_acts_target[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
-                r_right = (w_acts_target[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
+                r_left = (w_acts_target[hit_lane - 1] if hit_lane > 0 else 0) / val if hit_lane > 0 and val > 1e-5 else 0
+                r_right = (w_acts_target[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if hit_lane < num_lanes - 1 and val > 1e-5 else 0
                 
                 is_left_side = (hit_lane <= 4)
                 sr_top = sr_top_L if is_left_side else sr_top_R
@@ -388,7 +386,8 @@ class HybridInferenceEngine:
                 key_idx = 10 - hit_lane
                 key = KEYMAP[row].get(key_idx, "")
                 if key and key not in IGNORE_KEYS:
-                    pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": final_mode})
+                    if mode_focus == "hybrid" or hit_mode == mode_focus:
+                        pred_list.append({"frame": i, "key": key, "lane": hit_lane, "mode": hit_mode})
                     cooldown = cooldown_frames
 
         return pred_list
