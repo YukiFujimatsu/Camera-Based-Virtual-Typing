@@ -186,7 +186,8 @@ class HybridInferenceEngine:
         print("[2/3] CNN特徴量の事前ロードと推論を実行中...")
         self.cnn_model_path = cnn_model_path
         
-        self.cnn_T, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
+        # ★ 2次元出力対応に変更
+        self.cnn_T_L, self.cnn_T_R, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
 
         self.gt_frames_mode_a = []
@@ -198,7 +199,7 @@ class HybridInferenceEngine:
             
             phys_side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
             
-            if f < len(self.cnn_T) and ((phys_side == "L" and self.is_trk_R[f]) or (phys_side == "R" and self.is_trk_L[f])):
+            if f < len(self.cnn_T_L) and ((phys_side == "L" and self.is_trk_R[f]) or (phys_side == "R" and self.is_trk_L[f])):
                 self.gt_frames_mode_a.append(f)
             else:
                 self.gt_seq_mode_b += key
@@ -216,7 +217,8 @@ class HybridInferenceEngine:
         model.eval()
 
         total_frames = len(X_all)
-        cnn_T = np.zeros(total_frames)
+        cnn_T_L = np.zeros(total_frames)
+        cnn_T_R = np.zeros(total_frames)
         
         windows = [X_all[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
         if len(windows) > 0:
@@ -228,11 +230,13 @@ class HybridInferenceEngine:
                 for batch in loader:
                     probs = torch.sigmoid(model(batch[0].to(device))).cpu().numpy()
                     all_probs.append(probs)
-            cnn_T[past_frames : past_frames + len(np.concatenate(all_probs).flatten())] = np.concatenate(all_probs).flatten()
+            all_probs = np.concatenate(all_probs)
+            cnn_T_L[past_frames : past_frames + len(all_probs)] = all_probs[:, 0]
+            cnn_T_R[past_frames : past_frames + len(all_probs)] = all_probs[:, 1]
 
         is_trk_L = data['valid_L'].numpy()
         is_trk_R = data['valid_R'].numpy()
-        return cnn_T, is_trk_L, is_trk_R
+        return cnn_T_L, cnn_T_R, is_trk_L, is_trk_R
 
     def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
         cache_key = (winsize, poly_n, poly_sigma)
@@ -264,13 +268,12 @@ class HybridInferenceEngine:
         raw_flow_b = self.get_or_build_raw_flow(winsize_b, poly_n_b, poly_sigma_b)
         
         pred_list, cooldown = [], 0
-        min_frames = min(len(self.frames) - 1, len(self.cnn_T))
+        min_frames = min(len(self.frames) - 1, len(self.cnn_T_L))
         num_lanes = len(self.lane_boundaries) - 1
         
         w_acts_A = np.zeros((min_frames, num_lanes))
         w_acts_B = np.zeros((min_frames, num_lanes))
         
-        # フロー値の面積割り（ノイズキャンセル）を復活
         for i in range(min_frames):
             for j in range(num_lanes):
                 use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
@@ -305,24 +308,28 @@ class HybridInferenceEngine:
             
             # CNNのピーク検出（打鍵タイミング）
             is_cnn_hit = False
-            if self.cnn_T[i] > cnn_thresh:
-                val_prev = self.cnn_T[i-1] if i > 0 else 0
-                val_next = self.cnn_T[i+1] if i < len(self.cnn_T)-1 else 0
-                if self.cnn_T[i] >= val_prev and self.cnn_T[i] > val_next:
+            cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
+            if cnn_max > cnn_thresh:
+                val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
+                val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
+                if cnn_max >= val_prev and cnn_max > val_next:
                     is_cnn_hit = True
 
             is_hit = False
             hit_lane = -1
             final_mode = None
 
-            # 過去の強力なアルゴリズム復活：
-            # まず左右のフローを比較して、どちらの手が動いたのか（勝者）を決める。
-            # 勝った手がトラッキングロストしていれば、CNNの判定をキャンセルしモードBに譲る。
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
                 sum_act_L = np.sum(acts_A[0:5])
                 sum_act_R = np.sum(acts_A[5:11])
                 
-                if sum_act_L > sum_act_R:
+                # ★ 両手追跡時 (Pure A) はCNNのスコアで左右判定、それ以外はフローの総和で判定
+                if self.is_trk_L[i] and self.is_trk_R[i]:
+                    is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                else:
+                    is_screen_left_hit = sum_act_L > sum_act_R
+                
+                if is_screen_left_hit:
                     if self.is_trk_L[i]:
                         is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:5])), "A"
                     else:
@@ -339,7 +346,7 @@ class HybridInferenceEngine:
                 hit_L, hit_R = False, False
                 lane_L, lane_R = -1, -1
                 
-                # モードBもピーク検出（余韻による暴走防止）
+                # モードBもピーク検出
                 def is_flow_peak_B(lane):
                     val = w_acts_B[i, lane]
                     if val <= flow_thresh_b: return False

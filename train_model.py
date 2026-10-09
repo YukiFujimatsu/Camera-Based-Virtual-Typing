@@ -17,8 +17,8 @@ class KeystrokeImpactNet(nn.Module):
         
         self.fc1 = nn.Linear(256 * window_len, 64)
         self.dropout = nn.Dropout(0.3)
-        # ★ 1次元出力
-        self.fc_out = nn.Linear(64, 1) 
+        # ★ 左右判定を行うため2次元出力に変更
+        self.fc_out = nn.Linear(64, 2) 
 
     def forward(self, x):
         x = x.permute(0, 2, 1)
@@ -41,16 +41,17 @@ def train(train_files: list):
         y_list.append(data['y'])
        
     X_tensor = torch.cat(X_list, dim=0)
-    y_tensor = torch.cat(y_list, dim=0)
+    y_tensor = torch.cat(y_list, dim=0) # [N, 2]
    
-    dataset = TensorDataset(X_tensor, y_tensor.unsqueeze(1))
+    dataset = TensorDataset(X_tensor, y_tensor)
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
    
     model = KeystrokeImpactNet(in_features=X_tensor.shape[2], window_len=X_tensor.shape[1]).to(device)
    
-    total_pos = torch.sum(y_tensor).item()
-    total_neg = torch.sum(1.0 - y_tensor).item()
-    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
+    # ★ 2次元に対応した pos_weight の計算
+    total_pos = torch.sum(y_tensor, dim=0)
+    total_neg = torch.sum(1.0 - y_tensor, dim=0)
+    auto_pos_weight = (total_neg / torch.clamp(total_pos, min=1e-5)).to(device)
    
     criterion = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
