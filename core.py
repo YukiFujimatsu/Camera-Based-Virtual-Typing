@@ -263,31 +263,44 @@ class HybridInferenceEngine:
     def _preload_cnn_scores(self, cnn_model_path=None):
         if cnn_model_path is None: cnn_model_path = self.cnn_model_path
         data = torch.load(self.pt_file_path, weights_only=False)
-        X_all = data['X_all']
+        
+        # 左右独立の特徴量をロード
+        X_all_L = data['X_all_L']
+        X_all_R = data['X_all_R']
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
         past_frames, future_frames = 10, 3
         window_len = past_frames + future_frames + 1
-        model = KeystrokeImpactNet(in_features=X_all.shape[1], window_len=window_len).to(device)
+        model = KeystrokeImpactNet(in_features=X_all_L.shape[1], window_len=window_len).to(device)
         model.load_state_dict(torch.load(cnn_model_path, map_location=device, weights_only=True))
         model.eval()
 
-        total_frames = len(X_all)
+        total_frames = len(X_all_L)
         cnn_T_L, cnn_T_R = np.zeros(total_frames), np.zeros(total_frames)
         
-        windows = [X_all[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
-        if len(windows) > 0:
+        windows_L = [X_all_L[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        windows_R = [X_all_R[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        
+        if len(windows_L) > 0:
             from torch.utils.data import DataLoader, TensorDataset
-            dataset = TensorDataset(torch.stack(windows))
-            loader = DataLoader(dataset, batch_size=256, shuffle=False)
-            all_probs = []
+            
+            # 左手の推論
+            dataset_L = TensorDataset(torch.stack(windows_L))
+            loader_L = DataLoader(dataset_L, batch_size=256, shuffle=False)
+            probs_L = []
             with torch.no_grad():
-                for batch in loader:
-                    probs = torch.sigmoid(model(batch[0].to(device))).cpu().numpy()
-                    all_probs.append(probs)
-            all_probs = np.concatenate(all_probs)
-            cnn_T_L[past_frames : past_frames + len(all_probs)] = all_probs[:, 0]
-            cnn_T_R[past_frames : past_frames + len(all_probs)] = all_probs[:, 1]
+                for batch in loader_L:
+                    probs_L.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
+            cnn_T_L[past_frames : past_frames + len(windows_L)] = np.concatenate(probs_L).flatten()
+            
+            # 右手の推論
+            dataset_R = TensorDataset(torch.stack(windows_R))
+            loader_R = DataLoader(dataset_R, batch_size=256, shuffle=False)
+            probs_R = []
+            with torch.no_grad():
+                for batch in loader_R:
+                    probs_R.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
+            cnn_T_R[past_frames : past_frames + len(windows_R)] = np.concatenate(probs_R).flatten()
 
         is_trk_L = data['valid_L'].numpy()
         is_trk_R = data['valid_R'].numpy()

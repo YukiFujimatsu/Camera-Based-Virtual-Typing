@@ -5,7 +5,8 @@ from torch.utils.data import TensorDataset, DataLoader
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 class KeystrokeImpactNet(nn.Module):
-    def __init__(self, in_features=408, window_len=13):
+    # ★ in_features が片手分(204次元)になる
+    def __init__(self, in_features=204, window_len=14):
         super(KeystrokeImpactNet, self).__init__()
         self.conv1 = nn.Conv1d(in_channels=in_features, out_channels=128, kernel_size=3, padding=1, dilation=1)
         self.bn1 = nn.BatchNorm1d(128)
@@ -17,8 +18,8 @@ class KeystrokeImpactNet(nn.Module):
         
         self.fc1 = nn.Linear(256 * window_len, 64)
         self.dropout = nn.Dropout(0.3)
-        # ★ 左右判定を行うため2次元出力に変更
-        self.fc_out = nn.Linear(64, 2) 
+        # ★ 片手ずつ判定するため1次元出力に戻す
+        self.fc_out = nn.Linear(64, 1) 
 
     def forward(self, x):
         x = x.permute(0, 2, 1)
@@ -37,21 +38,25 @@ def train(train_files: list):
     X_list, y_list = [], []
     for file in train_files:
         data = torch.load(file, weights_only=False)
-        X_list.append(data['X'])
-        y_list.append(data['y'])
+        if len(data['X_L']) > 0:
+            X_list.append(data['X_L'])
+            y_list.append(data['y_L'])
+        if len(data['X_R']) > 0:
+            X_list.append(data['X_R'])
+            y_list.append(data['y_R'])
        
+    # 左手データと右手データを縦に連結 (学習データ数が2倍になる)
     X_tensor = torch.cat(X_list, dim=0)
-    y_tensor = torch.cat(y_list, dim=0) # [N, 2]
+    y_tensor = torch.cat(y_list, dim=0)
    
-    dataset = TensorDataset(X_tensor, y_tensor)
+    dataset = TensorDataset(X_tensor, y_tensor.unsqueeze(1))
     dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
    
     model = KeystrokeImpactNet(in_features=X_tensor.shape[2], window_len=X_tensor.shape[1]).to(device)
    
-    # ★ 2次元に対応した pos_weight の計算
-    total_pos = torch.sum(y_tensor, dim=0)
-    total_neg = torch.sum(1.0 - y_tensor, dim=0)
-    auto_pos_weight = (total_neg / torch.clamp(total_pos, min=1e-5)).to(device)
+    total_pos = torch.sum(y_tensor).item()
+    total_neg = torch.sum(1.0 - y_tensor).item()
+    auto_pos_weight = torch.tensor([total_neg / max(total_pos, 1e-5)], dtype=torch.float32).to(device)
    
     criterion = nn.BCEWithLogitsLoss(pos_weight=auto_pos_weight)
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
