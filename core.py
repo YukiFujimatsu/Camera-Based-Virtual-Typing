@@ -37,26 +37,54 @@ def get_ground_truth_keys(csv_path):
                 gt_keys.append(clean_k)
     return gt_keys
 
+def align_key_sequences(ref, hyp):
+    n, m = len(ref), len(hyp)
+    dp = np.zeros((n + 1, m + 1), dtype=int)
+    ptr = np.zeros((n + 1, m + 1), dtype=int)
+    for i in range(1, n + 1): dp[i][0] = i; ptr[i][0] = 1
+    for j in range(1, m + 1): dp[0][j] = j; ptr[0][j] = 2
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = 0 if ref[i-1] == hyp[j-1] else 1
+            val_sub = dp[i-1][j-1] + cost
+            val_del = dp[i-1][j] + 1
+            val_ins = dp[i][j-1] + 1
+            min_val = min(val_sub, val_del, val_ins)
+            dp[i][j] = min_val
+            if min_val == val_sub: ptr[i][j] = 0
+            elif min_val == val_del: ptr[i][j] = 1
+            else: ptr[i][j] = 2
+    i, j = n, m
+    alignment = []
+    while i > 0 or j > 0:
+        if ptr[i][j] == 0:
+            status = "Correct" if ref[i-1] == hyp[j-1] else "Substitution"
+            alignment.append((ref[i-1], hyp[j-1], status))
+            i -= 1; j -= 1
+        elif ptr[i][j] == 1:
+            alignment.append((ref[i-1], "NONE", "Deletion"))
+            i -= 1
+        else:
+            alignment.append(("NONE", hyp[j-1], "Insertion"))
+            j -= 1
+    return alignment[::-1]
+
 def get_skin_hsv_thresholds(image_bgr, landmarks, width, height):
     """ キャリブレーション時の手のランドマーク周辺から肌色HSVの閾値を動的に計算 """
     hsv_image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     h_vals, s_vals, v_vals = [], [], []
 
-    # サンプリングするランドマーク (手首, 指の付け根, 指先)
     sample_indices = [0, 5, 9, 13, 17, 4, 8, 12, 16, 20]
     
     for hl in landmarks:
         for idx in sample_indices:
             x = int(hl[idx].x * width)
             y = int(hl[idx].y * height)
-            
-            # 3x3ピクセルの領域から色をサンプリング
             for dy in range(-1, 2):
                 for dx in range(-1, 2):
                     nx, ny = x + dx, y + dy
                     if 0 <= nx < width and 0 <= ny < height:
                         h, s, v = hsv_image[ny, nx]
-                        # 極端な黒つぶれ/白飛びは除外してサンプリング
                         if s > 10 and v > 10: 
                             h_vals.append(h)
                             s_vals.append(s)
@@ -65,7 +93,6 @@ def get_skin_hsv_thresholds(image_bgr, landmarks, width, height):
     if not h_vals:
         return np.array([0, 20, 20]), np.array([20, 255, 255])
     
-    # --- Hue (色相) の計算 ---
     h_vals = np.array(h_vals)
     h_vals_adj = np.where(h_vals > 160, h_vals - 180, h_vals)
     h_median = np.median(h_vals_adj)
@@ -74,16 +101,13 @@ def get_skin_hsv_thresholds(image_bgr, landmarks, width, height):
     h_min = int(max(0, h_median - h_margin))
     h_max = int(min(179, h_median + h_margin))
     
-    # --- Saturation (彩度) と Value (明度) の計算 ---
     s_vals, v_vals = np.array(s_vals), np.array(v_vals)
     s_mean, s_std = np.mean(s_vals), np.std(s_vals)
     v_mean, v_std = np.mean(v_vals), np.std(v_vals)
     
-    # 影（暗くなる）と 光（白っぽくなる）を許容するため、下限・上限に大きなマージン(標準偏差の約3倍)を取る
     s_min = int(max(10, s_mean - s_std * 3.0))
     s_max = int(min(255, s_mean + s_std * 2.5))
-    
-    v_min = int(max(10, v_mean - v_std * 3.5)) # 影はかなり暗くなるので下限を広く
+    v_min = int(max(10, v_mean - v_std * 3.5)) 
     v_max = int(min(255, v_mean + v_std * 2.5))
 
     lower_skin = np.array([h_min, s_min, v_min], dtype=np.uint8)
@@ -126,7 +150,6 @@ def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task
     cap.release()
     if not all_points: return None, None, None, None, None, None
     
-    # 肌色閾値の動的取得
     lower_skin, upper_skin = get_skin_hsv_thresholds(best_frame_image, best_frame_landmarks, width, height)
     
     all_points = np.array(all_points)
@@ -156,6 +179,22 @@ def compute_cer(pred_seq: str, gt_seq: str) -> float:
             d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
     return float(d[len(pred_seq)][len(gt_seq)] / max(len(gt_seq), 1))
 
+def compute_timing_f1(pred_frames, gt_frames, tolerance=5):
+    matched_gts, matched_preds = set(), set()
+    for gt in gt_frames:
+        best_pred, min_diff = -1, float('inf')
+        for p in pred_frames:
+            if p in matched_preds: continue
+            diff = abs(p - gt)
+            if diff <= tolerance and diff < min_diff:
+                min_diff, best_pred = diff, p
+        if best_pred != -1:
+            matched_gts.add(gt); matched_preds.add(best_pred)
+            
+    total_gt, total_pred = max(len(gt_frames), 1), max(len(pred_frames), 1)
+    recall, precision = len(matched_gts) / total_gt, len(matched_gts) / total_pred
+    return (2 * precision * recall) / max(precision + recall, 1e-5)
+
 class HybridInferenceEngine:
     def __init__(self, pt_file_path, video_path, csv_path, cnn_model_path="keystroke_model.pth", max_alpha=80):
         self.pt_file_path = pt_file_path
@@ -163,7 +202,7 @@ class HybridInferenceEngine:
         self.max_alpha = max_alpha  
         
         self.anchor_y, self.lane_boundaries, _, _, self.lower_skin, self.upper_skin = calibrate_system(video_path, csv_path, "hand_landmarker.task")
-        print(f"  -> 肌色キャリブレーション結果: Hue={self.lower_skin[0]}~{self.upper_skin[0]}")
+        print(f"  -> 肌色キャリブレーション結果: Hue={self.lower_skin[0]}~{self.upper_skin[0]}, S={self.lower_skin[1]}~{self.upper_skin[1]}, V={self.lower_skin[2]}~{self.upper_skin[2]}")
         
         self.gt_df = pd.read_csv(csv_path)
         impact_df = self.gt_df[self.gt_df['is_impact'] == 1]
@@ -192,16 +231,13 @@ class HybridInferenceEngine:
             ret, frame = cap.read()
             if not ret: break
             cropped = frame[self.base_y_min:self.base_y_max, :]
-            
-            # グレースケール（フロー計算用）
             gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
             self.frames.append(gray)
             
-            # 肌色マスク生成（ノイズ除去用）
             hsv = cv2.cvtColor(cropped, cv2.COLOR_BGR2HSV)
             mask = cv2.inRange(hsv, self.lower_skin, self.upper_skin)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel) # 小さいノイズ除去
-            mask = cv2.dilate(mask, kernel, iterations=1)         # 領域を少し膨張
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.dilate(mask, kernel, iterations=1)
             self.skin_masks.append(mask)
             
         cap.release()
@@ -294,7 +330,6 @@ class HybridInferenceEngine:
         w_acts_B = np.zeros((min_frames, num_lanes))
         
         for i in range(min_frames):
-            # i+1フレーム目の肌色マスクを使用 (フローは i から i+1 の動き)
             curr_mask = self.skin_masks[i + 1] 
 
             for j in range(num_lanes):
@@ -309,7 +344,6 @@ class HybridInferenceEngine:
                     lane_flow = raw_flow_a[i, r_min:r_max, x_s:x_e]
                     lane_mask = curr_mask[r_min:r_max, x_s:x_e]
                     
-                    # ★ 服や影のノイズを除去（肌色の部分のみフローを抽出）
                     masked_flow = np.where(lane_mask > 0, lane_flow, 0)
                     active_area = np.count_nonzero(masked_flow)
                     if active_area > 0:
@@ -324,7 +358,6 @@ class HybridInferenceEngine:
                     lane_flow = raw_flow_b[i, r_min:r_max, x_s:x_e]
                     lane_mask = curr_mask[r_min:r_max, x_s:x_e]
                     
-                    # ★ モードBにも適用
                     masked_flow = np.where(lane_mask > 0, lane_flow, 0)
                     active_area = np.count_nonzero(masked_flow)
                     if active_area > 0:
@@ -338,7 +371,6 @@ class HybridInferenceEngine:
             acts_A = w_acts_A[i]
             acts_B = w_acts_B[i]
             
-            # CNNのピーク検出（打鍵タイミング）
             is_cnn_hit = False
             cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
             if cnn_max > cnn_thresh:
