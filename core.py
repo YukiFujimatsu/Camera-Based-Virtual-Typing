@@ -387,23 +387,33 @@ class HybridInferenceEngine:
             is_cnn_hit = False
             cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
             if cnn_max > cnn_thresh:
-                val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
-                val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
-                if cnn_max >= val_prev and cnn_max > val_next:
+                # 1. 確率がほぼ1.0 (0.999以上) に達した場合は無条件で強制検出
+                if cnn_max >= 0.999:
                     is_cnn_hit = True
+                else:
+                    val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
+                    val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
+                    
+                    # 2. 不等号の向きを変更 (現在 > 1F前 かつ 現在 >= 1F後)
+                    if cnn_max > val_prev and cnn_max >= val_next:
+                        is_cnn_hit = True
 
             is_hit = False
             hit_lane = -1
             final_mode = None
 
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                sum_act_L = np.sum(acts_A[0:5])
-                sum_act_R = np.sum(acts_A[5:11])
-                
+                # 両手が見えている場合はCNNのスコアで左右判定
                 if self.is_trk_L[i] and self.is_trk_R[i]:
                     is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                # 片手のみ見えている場合は、強制的に見えている手とする
+                elif self.is_trk_L[i]:
+                    is_screen_left_hit = True
+                elif self.is_trk_R[i]:
+                    is_screen_left_hit = False
                 else:
-                    is_screen_left_hit = sum_act_L > sum_act_R
+                    # 両手ロスト時はフェイルセーフ
+                    is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
                 
                 if is_screen_left_hit:
                     if self.is_trk_L[i]:
