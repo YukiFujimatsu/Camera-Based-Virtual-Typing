@@ -390,8 +390,7 @@ class HybridInferenceEngine:
                 val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
                 val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
                 
-                # 0.999の強制検知は外し、頂上（プラトー）の最初のフレームを捉える
-                if cnn_max > val_prev and cnn_max >= val_next:
+                if cnn_max >= val_prev and cnn_max > val_next:
                     is_cnn_hit = True
 
             is_hit = False
