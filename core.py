@@ -1,79 +1,181 @@
-#!/usr/bin/env python
-# coding: utf-8
-
-import os
-import glob
-import sys
-import optuna
-import core
-import re
+import cv2
 import numpy as np
+import pandas as pd
+import os
+import gc
+import torch
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+from train_model import KeystrokeImpactNet
 
-def get_dataset_files(pattern="dataset_*_processed.pt"):
-    files = glob.glob(pattern)
-    def extract_number(filepath):
-        numbers = re.findall(r'\d+', os.path.basename(filepath))
-        return int(numbers[0]) if numbers else 0
-    return sorted(files, key=extract_number)
+IGNORE_KEYS = {"enter", "backspace", "space", "shift", "capslock", "tab", "ctrl", "alt", "minus"}
 
-class EarlyStoppingCallback:
-    def __init__(self, patience: int):
-        self.patience = patience
-        self.best_value = None
-        self.wait = 0
+KEYMAP = {
+    "top":    {0: "q", 1: "w", 2: "e", 3: "r", 4: "t", 5: "y", 6: "u", 7: "i", 8: "o", 9: "p", 10: "backspace"},
+    "middle": {0: "a", 1: "s", 2: "d", 3: "f", 4: "g", 5: "h", 6: "j", 7: "k", 8: "l", 9: ";", 10: "enter"},
+    "bottom": {0: "z", 1: "x", 2: "c", 3: "v", 4: "b", 5: "n", 6: "m", 7: ",", 8: ".", 9: "/", 10: "shift"}
+}
 
-    def __call__(self, study: optuna.study.Study, trial: optuna.trial.FrozenTrial) -> None:
-        if self.best_value is None:
-            self.best_value = study.best_value
-        elif study.best_value < self.best_value:
-            self.best_value = study.best_value
-            self.wait = 0
-        else:
-            self.wait += 1
-            if self.wait >= self.patience:
-                print(f"\n  -> [Early Stopping] {self.patience}回連続で改善が見られないため探索を打ち切ります。")
-                study.stop()
+TOLERANT_LANE_MAP = {
+    "q": [0], "w": [0, 1], "e": [1, 2], "r": [2, 3], "t": [3, 4], "y": [4, 5], "u": [5, 6], "i": [6, 7], "o": [7, 8], "p": [8, 9], "backspace": [10],
+    "a": [0], "s": [1], "d": [2], "f": [3], "g": [4], "h": [5], "j": [6], "k": [7], "l": [8], ";": [9], "enter": [10],
+    "z": [0, 1], "x": [1, 2], "c": [2, 3], "v": [3, 4], "b": [4, 5], "n": [5, 6], "m": [6, 7], ",": [7, 8], "comma": [7, 8], ".": [8, 9], "period": [8, 9], "/": [9, 10], "shift": [10]
+}
 
-def build_gt_lists(opt):
-    gt_list_all = []
-    gt_list_b = []
-    
-    impact_df = opt.gt_df[opt.gt_df['is_impact'] == 1]
-    all_gt_frames = impact_df['frame_id'].tolist()
-    eval_start = min(all_gt_frames) if all_gt_frames else 0
-    eval_end = max(all_gt_frames) if all_gt_frames else 0
-    
-    eval_df = opt.gt_df[(opt.gt_df['frame_id'] >= eval_start) & (opt.gt_df['frame_id'] <= eval_end)]
-    
-    for _, row in eval_df[(eval_df['is_impact'] == 1) & (eval_df['pressed_key'].notna())].iterrows():
-        f = int(row['frame_id'])
-        k_str = str(row['pressed_key'])
-        if k_str == 'None' or k_str.lower() == 'nan': continue
-        for k in k_str.split("|"):
+def get_ground_truth_keys(csv_path):
+    df_gt = pd.read_csv(csv_path)
+    gt_keys = []
+    impacts = df_gt[(df_gt['is_impact'] == 1) & (df_gt['pressed_key'].notna())]
+    for _, row in impacts.iterrows():
+        key_str = str(row['pressed_key'])
+        if key_str == 'None' or key_str.lower() == 'nan':
+            continue
+        for k in key_str.split("|"):
             clean_k = k.lower().replace("key", "").strip()
-            if clean_k and clean_k not in core.IGNORE_KEYS:
-                item = {"frame": f, "key": clean_k}
-                gt_list_all.append(item)
-                
-                lanes = core.TOLERANT_LANE_MAP.get(clean_k, [5])
-                phys_side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-                
-                if f < len(opt.cnn_T_L):
-                    is_tracked = (phys_side == "L" and opt.is_trk_R[f]) or (phys_side == "R" and opt.is_trk_L[f])
-                    if not is_tracked:
-                        gt_list_b.append(item)
-                else:
-                    gt_list_b.append(item)
-                    
-    return gt_list_all, gt_list_b
+            if clean_k and clean_k != "none" and clean_k != "nan":
+                gt_keys.append(clean_k)
+    return gt_keys
 
-# ★ 新規追加: タイミング最適化用スコア (F1最大化 + フレーム誤差の最小化)
-def compute_timing_score(pred_frames, gt_frames, tolerance=5):
-    if not gt_frames:
-        return 1.0 if pred_frames else 0.0
-        
+def align_key_sequences(ref, hyp):
+    n, m = len(ref), len(hyp)
+    dp = np.zeros((n + 1, m + 1), dtype=int)
+    ptr = np.zeros((n + 1, m + 1), dtype=int)
+    for i in range(1, n + 1): dp[i][0] = i; ptr[i][0] = 1
+    for j in range(1, m + 1): dp[0][j] = j; ptr[0][j] = 2
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = 0 if ref[i-1] == hyp[j-1] else 1
+            val_sub = dp[i-1][j-1] + cost
+            val_del = dp[i-1][j] + 1
+            val_ins = dp[i][j-1] + 1
+            min_val = min(val_sub, val_del, val_ins)
+            dp[i][j] = min_val
+            if min_val == val_sub: ptr[i][j] = 0
+            elif min_val == val_del: ptr[i][j] = 1
+            else: ptr[i][j] = 2
+    i, j = n, m
+    alignment = []
+    while i > 0 or j > 0:
+        if ptr[i][j] == 0:
+            status = "Correct" if ref[i-1] == hyp[j-1] else "Substitution"
+            alignment.append((ref[i-1], hyp[j-1], status))
+            i -= 1; j -= 1
+        elif ptr[i][j] == 1:
+            alignment.append((ref[i-1], "NONE", "Deletion"))
+            i -= 1
+        else:
+            alignment.append(("NONE", hyp[j-1], "Insertion"))
+            j -= 1
+    return alignment[::-1]
+
+def get_skin_hsv_thresholds(image_bgr, landmarks, width, height):
+    hsv_image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    h_vals, s_vals, v_vals = [], [], []
+    sample_indices = [0, 5, 9, 13, 17, 4, 8, 12, 16, 20]
+    for hl in landmarks:
+        for idx in sample_indices:
+            x = int(hl[idx].x * width)
+            y = int(hl[idx].y * height)
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < width and 0 <= ny < height:
+                        h, s, v = hsv_image[ny, nx]
+                        if s > 10 and v > 10: 
+                            h_vals.append(h)
+                            s_vals.append(s)
+                            v_vals.append(v)
+    if not h_vals:
+        return np.array([0, 20, 20]), np.array([20, 255, 255])
+    
+    h_vals = np.array(h_vals)
+    h_vals_adj = np.where(h_vals > 160, h_vals - 180, h_vals)
+    h_median = np.median(h_vals_adj)
+    h_std = np.std(h_vals_adj)
+    h_margin = max(15, h_std * 2.0)
+    h_min = int(max(0, h_median - h_margin))
+    h_max = int(min(179, h_median + h_margin))
+    
+    s_vals, v_vals = np.array(s_vals), np.array(v_vals)
+    s_mean, s_std = np.mean(s_vals), np.std(s_vals)
+    v_mean, v_std = np.mean(v_vals), np.std(v_vals)
+    
+    s_min = int(max(10, s_mean - s_std * 3.0))
+    s_max = int(min(255, s_mean + s_std * 2.5))
+    v_min = int(max(10, v_mean - v_std * 3.5)) 
+    v_max = int(min(255, v_mean + v_std * 2.5))
+
+    lower_skin = np.array([h_min, s_min, v_min], dtype=np.uint8)
+    upper_skin = np.array([h_max, s_max, v_max], dtype=np.uint8)
+    return lower_skin, upper_skin
+
+def calibrate_system(video_path, csv_path, task_model_path="hand_landmarker.task"):
+    if not os.path.exists(task_model_path): return None, None, None, None, None, None
+    df_gt = pd.read_csv(csv_path)
+    base_options = python.BaseOptions(model_asset_path=task_model_path)
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options, num_hands=2, 
+        min_hand_detection_confidence=0.5, min_tracking_confidence=0.5
+    )
+    cap = cv2.VideoCapture(video_path)
+    width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    calib_frames = df_gt[df_gt['is_home_calibration'] == 1]['frame_id'].tolist()
+    if len(calib_frames) > 10: calib_frames = calib_frames[5:-5]
+    all_points = []
+    best_frame_image, best_frame_landmarks = None, None
+
+    with vision.HandLandmarker.create_from_options(options) as landmarker:
+        for frame_id in calib_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
+            ret, frame = cap.read()
+            if not ret: continue
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            res = landmarker.detect(mp_image)
+            fps_points = []
+            if res.hand_landmarks:
+                for hl in res.hand_landmarks:
+                    for idx in [8, 12, 16, 20]:
+                        fps_points.append([hl[idx].x * width, hl[idx].y * height])
+            if len(fps_points) == 8:
+                all_points.append(fps_points)
+                if best_frame_image is None:
+                    best_frame_image = frame.copy()
+                    best_frame_landmarks = res.hand_landmarks
+    cap.release()
+    if not all_points: return None, None, None, None, None, None
+    
+    lower_skin, upper_skin = get_skin_hsv_thresholds(best_frame_image, best_frame_landmarks, width, height)
+    
+    all_points = np.array(all_points)
+    for i in range(len(all_points)):
+        all_points[i] = all_points[i][all_points[i][:, 0].argsort()]
+    mean_points = all_points.mean(axis=0)
+    anchor_y = int(mean_points[:, 1].mean())
+    sx = np.sort(mean_points[:, 0])
+    finger_indices = np.array([0, 1, 2, 3, 6, 7, 8, 9])
+    key_pitch, base_x = np.polyfit(finger_indices, sx, 1)
+
+    bounds = [base_x - 3.5 * key_pitch]
+    for i in range(10): bounds.append(base_x + (i - 0.5) * key_pitch)
+    bounds.append(base_x + 9.5 * key_pitch)
+    lane_boundaries = [max(0, min(width, int(b))) for b in bounds]
+    
+    return anchor_y, lane_boundaries, best_frame_image, best_frame_landmarks, lower_skin, upper_skin
+
+def compute_cer(pred_seq: str, gt_seq: str) -> float:
+    if not gt_seq: return 1.0 if pred_seq else 0.0
+    d = np.zeros((len(pred_seq) + 1, len(gt_seq) + 1), dtype=int)
+    for i in range(len(pred_seq) + 1): d[i][0] = i
+    for j in range(len(gt_seq) + 1): d[0][j] = j
+    for i in range(1, len(pred_seq) + 1):
+        for j in range(1, len(gt_seq) + 1):
+            cost = 0 if pred_seq[i - 1] == gt_seq[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+    return float(d[len(pred_seq)][len(gt_seq)] / max(len(gt_seq), 1))
+
+def compute_timing_f1(pred_frames, gt_frames, tolerance=5):
     matched_gts, matched_preds = set(), set()
-    errors = []
     for gt in gt_frames:
         best_pred, min_diff = -1, float('inf')
         for p in pred_frames:
@@ -82,233 +184,301 @@ def compute_timing_score(pred_frames, gt_frames, tolerance=5):
             if diff <= tolerance and diff < min_diff:
                 min_diff, best_pred = diff, p
         if best_pred != -1:
-            matched_gts.add(gt)
-            matched_preds.add(best_pred)
-            errors.append(min_diff)
+            matched_gts.add(gt); matched_preds.add(best_pred)
             
     total_gt, total_pred = max(len(gt_frames), 1), max(len(pred_frames), 1)
-    recall = len(matched_gts) / total_gt
-    precision = len(matched_gts) / total_pred
-    f1 = (2 * precision * recall) / max(precision + recall, 1e-5)
-    
-    # 誤差(ズレ)の平均を計算。これにより delay_b がジャストのタイミングに収束しやすくなる
-    mean_err = sum(errors) / max(len(errors), 1)
-    
-    # (1 - F1) をベースに、1フレームのズレにつき 0.01 のペナルティを加算
-    return (1.0 - f1) + (0.01 * mean_err)
+    recall, precision = len(matched_gts) / total_gt, len(matched_gts) / total_pred
+    return (2 * precision * recall) / max(precision + recall, 1e-5)
 
-def compute_time_aware_col_cer(pred_list, gt_list, max_shift=15, penalty_margin=5):
-    if not gt_list: return 1.0 if pred_list else 0.0
-    n, m = len(gt_list), len(pred_list)
-    dp = np.full((n + 1, m + 1), float('inf'))
-    
-    dp[0][0] = 0
-    for i in range(1, n + 1): dp[i][0] = i
-    for j in range(1, m + 1): dp[0][j] = j
+class HybridInferenceEngine:
+    def __init__(self, pt_file_path, video_path, csv_path, cnn_model_path="keystroke_model.pth", max_alpha=80):
+        self.pt_file_path = pt_file_path
+        self.video_path = video_path
+        self.max_alpha = max_alpha  
         
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            f_gt = gt_list[i-1]["frame"]
-            f_pred = pred_list[j-1]["frame"]
-            frame_diff = abs(f_gt - f_pred)
+        self.anchor_y, self.lane_boundaries, _, _, self.lower_skin, self.upper_skin = calibrate_system(video_path, csv_path, "hand_landmarker.task")
+        print(f"  -> 肌色キャリブレーション結果: Hue={self.lower_skin[0]}~{self.upper_skin[0]}, S={self.lower_skin[1]}~{self.upper_skin[1]}, V={self.lower_skin[2]}~{self.upper_skin[2]}")
+        
+        self.gt_df = pd.read_csv(csv_path)
+        impact_df = self.gt_df[self.gt_df['is_impact'] == 1]
+        self.all_gt_frames = impact_df['frame_id'].tolist()
+        self.eval_start = min(self.all_gt_frames) if self.all_gt_frames else 0
+        self.eval_end = max(self.all_gt_frames) if self.all_gt_frames else 0
+        
+        eval_df = self.gt_df[(self.gt_df['frame_id'] >= self.eval_start) & (self.gt_df['frame_id'] <= self.eval_end)]
+        filtered_gt = eval_df[~eval_df['pressed_key'].isin(IGNORE_KEYS) & (eval_df['pressed_key'].notna())]
+        self.gt_sequence = "".join(filtered_gt['pressed_key'].astype(str).tolist())
+        
+        self.flow_caches = {}
+        self.MAX_CACHE_SIZE = 4 
+        
+        print("\n[1/3] 動画データをメモリに展開し、肌色マスクを生成中...")
+        cap = cv2.VideoCapture(self.video_path)
+        self.frames = []
+        self.skin_masks = []
+        self.frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.base_y_min = max(0, self.anchor_y - self.max_alpha)
+        self.base_y_max = min(self.frame_height, self.anchor_y + self.max_alpha)
+        
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        
+        while True:
+            ret, frame = cap.read()
+            if not ret: break
+            cropped = frame[self.base_y_min:self.base_y_max, :]
+            gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
+            self.frames.append(gray)
             
-            if frame_diff > max_shift:
-                val_sub = float('inf')
+            hsv = cv2.cvtColor(cropped, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, self.lower_skin, self.upper_skin)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.dilate(mask, kernel, iterations=1)
+            self.skin_masks.append(mask)
+            
+        cap.release()
+        
+        print(f"  -> {len(self.frames)} フレームのロードおよびマスク生成完了。")
+        print("[2/3] CNN特徴量の事前ロードと推論を実行中...")
+        self.cnn_model_path = cnn_model_path
+        self.cnn_T_L, self.cnn_T_R, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
+        print("  -> CNNスコアのロード完了。")
+
+        self.gt_frames_mode_a = []
+        self.gt_seq_mode_b = ""
+        for _, row in filtered_gt.iterrows():
+            f = int(row['frame_id'])
+            key = str(row['pressed_key'])
+            lanes = TOLERANT_LANE_MAP.get(key, [5])
+            phys_side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
+            if f < len(self.cnn_T_L) and ((phys_side == "L" and self.is_trk_R[f]) or (phys_side == "R" and self.is_trk_L[f])):
+                self.gt_frames_mode_a.append(f)
             else:
-                gt_key = gt_list[i-1]["key"]
-                pred_lane = pred_list[j-1]["lane"]
-                phys_pred_lane = 10 - pred_lane
-                allowed_lanes = core.TOLERANT_LANE_MAP.get(gt_key, [])
-                
-                col_cost = 0 if phys_pred_lane in allowed_lanes else 1
-                time_penalty = (frame_diff - penalty_margin) * 0.1 if frame_diff > penalty_margin else 0.0
-                val_sub = dp[i-1][j-1] + col_cost + time_penalty
-                
-            val_del = dp[i-1][j] + 1
-            val_ins = dp[i][j-1] + 1
-            dp[i][j] = min(val_sub, val_del, val_ins)
+                self.gt_seq_mode_b += key
+
+    def _preload_cnn_scores(self, cnn_model_path=None):
+        if cnn_model_path is None: cnn_model_path = self.cnn_model_path
+        data = torch.load(self.pt_file_path, weights_only=False)
+        X_all_L, X_all_R = data['X_all_L'], data['X_all_R']
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        past_frames, future_frames = 10, 3
+        window_len = past_frames + future_frames + 1
+        model = KeystrokeImpactNet(in_features=X_all_L.shape[1], window_len=window_len).to(device)
+        model.load_state_dict(torch.load(cnn_model_path, map_location=device, weights_only=True))
+        model.eval()
+
+        total_frames = len(X_all_L)
+        cnn_T_L, cnn_T_R = np.zeros(total_frames), np.zeros(total_frames)
+        
+        windows_L = [X_all_L[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        windows_R = [X_all_R[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        
+        if len(windows_L) > 0:
+            from torch.utils.data import DataLoader, TensorDataset
+            dataset_L = TensorDataset(torch.stack(windows_L))
+            loader_L = DataLoader(dataset_L, batch_size=256, shuffle=False)
+            probs_L = []
+            with torch.no_grad():
+                for batch in loader_L:
+                    probs_L.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
+            cnn_T_L[past_frames : past_frames + len(windows_L)] = np.concatenate(probs_L).flatten()
             
-    return float(dp[n][m] / max(n, 1))
+            dataset_R = TensorDataset(torch.stack(windows_R))
+            loader_R = DataLoader(dataset_R, batch_size=256, shuffle=False)
+            probs_R = []
+            with torch.no_grad():
+                for batch in loader_R:
+                    probs_R.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
+            cnn_T_R[past_frames : past_frames + len(windows_R)] = np.concatenate(probs_R).flatten()
 
-def objective_stage1(trial, opt):
-    winsize_a = trial.suggest_categorical("fb_winsize_a", [11, 13, 15, 17])
-    poly_n_a = trial.suggest_categorical("fb_poly_n_a", [5, 7])
-    poly_sigma_a = trial.suggest_float("fb_poly_sigma_a", 1.1, 1.5, step=0.1) if poly_n_a == 5 else trial.suggest_float("fb_poly_sigma_a", 1.5, 2.0, step=0.1)
-    
-    cnn_thresh = trial.suggest_float("cnn_thresh", 0.3, 0.95)
-    
-    cd_same_lane = trial.suggest_int("cd_same_lane", 5, 20)
-    cd_same_hand = trial.suggest_int("cd_same_hand", 0, 15)
-    cd_other_hand = trial.suggest_int("cd_other_hand", 0, 10)
+        is_trk_L = data['valid_L'].numpy()
+        is_trk_R = data['valid_R'].numpy()
+        return cnn_T_L, cnn_T_R, is_trk_L, is_trk_R
 
-    num_lanes = len(opt.lane_boundaries) - 1
-    l_weights = [1.0] * num_lanes
-    l_alphas = [{"top": 35, "bottom": 10}] * num_lanes
+    def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
+        cache_key = (winsize, poly_n, poly_sigma)
+        if cache_key in self.flow_caches: return self.flow_caches[cache_key]
+        if len(self.flow_caches) >= self.MAX_CACHE_SIZE:
+            self.flow_caches.pop(next(iter(self.flow_caches)))
+            gc.collect()
+        num_frames = len(self.frames) - 1
+        height, width = self.frames[0].shape
+        raw_flow = np.zeros((num_frames, height, width), dtype=np.float16)
+        prev_gray = self.frames[0]
+        for i in range(num_frames):
+            curr_gray = self.frames[i+1]
+            flow = cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, 0.5, 3, winsize, 3, poly_n, poly_sigma, 0)
+            f_y = flow[..., 1]; f_y[f_y < 1.0] = 0
+            raw_flow[i] = f_y
+            prev_gray = curr_gray
+        self.flow_caches[cache_key] = raw_flow
+        return raw_flow
 
-    pred_list = opt.simulate_detection(winsize_a, poly_n_a, poly_sigma_a, 11, 5, 1.1, 
-                                      cnn_thresh, 99999.0, 
-                                      0.25, 0.25, 0.15, 0.15, 0.1, 0.1,
-                                      cd_same_lane, cd_same_hand, cd_other_hand, 0,
-                                      l_weights, l_alphas, l_weights, l_alphas,
-                                      mode_focus="A")
-    
-    pred_frames = [p["frame"] for p in pred_list]
-    # ★ 変更: タイミング特化の新しいスコア関数を使用
-    return compute_timing_score(pred_frames, opt.gt_frames_mode_a, tolerance=5)
+    def simulate_detection(self, winsize_a, poly_n_a, poly_sigma_a, winsize_b, poly_n_b, poly_sigma_b, 
+                           cnn_thresh, flow_thresh_b, 
+                           sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R,
+                           cd_same_lane, cd_same_hand, cd_other_hand, delay_b, # ★ クールダウン分割＆ディレイ追加
+                           lane_weights_a, lane_alphas_a, lane_weights_b, lane_alphas_b,
+                           mode_focus="hybrid"):
+        
+        raw_flow_a = self.get_or_build_raw_flow(winsize_a, poly_n_a, poly_sigma_a)
+        raw_flow_b = self.get_or_build_raw_flow(winsize_b, poly_n_b, poly_sigma_b)
+        
+        pred_list = []
+        min_frames = min(len(self.frames) - 1, len(self.cnn_T_L))
+        num_lanes = len(self.lane_boundaries) - 1
+        
+        w_acts_A = np.zeros((min_frames, num_lanes))
+        w_acts_B = np.zeros((min_frames, num_lanes))
+        
+        # 11レーン独立のクールダウンタイマー
+        cooldown_timers = np.zeros(num_lanes, dtype=int)
+        
+        for i in range(min_frames):
+            curr_mask = self.skin_masks[i + 1] 
+            for j in range(num_lanes):
+                use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
+                
+                if use_mode_a and raw_flow_a is not None:
+                    a_top, a_bot = lane_alphas_a[j]["top"], lane_alphas_a[j]["bottom"]
+                    r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
+                    r_max = min(raw_flow_a.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    
+                    lane_flow = raw_flow_a[i, r_min:r_max, x_s:x_e]
+                    lane_mask = curr_mask[r_min:r_max, x_s:x_e]
+                    masked_flow = np.where(lane_mask > 0, lane_flow, 0)
+                    active_area = np.count_nonzero(masked_flow)
+                    if active_area > 0:
+                        w_acts_A[i, j] = (np.sum(masked_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_a[j]
+                    
+                elif not use_mode_a and raw_flow_b is not None:
+                    a_top, a_bot = lane_alphas_b[j]["top"], lane_alphas_b[j]["bottom"]
+                    r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
+                    r_max = min(raw_flow_b.shape[1], (self.anchor_y + a_bot) - self.base_y_min)
+                    x_s, x_e = self.lane_boundaries[j], self.lane_boundaries[j+1]
+                    
+                    lane_flow = raw_flow_b[i, r_min:r_max, x_s:x_e]
+                    lane_mask = curr_mask[r_min:r_max, x_s:x_e]
+                    masked_flow = np.where(lane_mask > 0, lane_flow, 0)
+                    active_area = np.count_nonzero(masked_flow)
+                    if active_area > 0:
+                        w_acts_B[i, j] = (np.sum(masked_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_b[j]
 
-def objective_stage2(trial, opt, best_s1, gt_list_b):
-    winsize_b = trial.suggest_categorical("fb_winsize_b", [11, 13, 15, 17])
-    poly_n_b = trial.suggest_categorical("fb_poly_n_b", [5, 7])
-    poly_sigma_b = trial.suggest_float("fb_poly_sigma_b", 1.1, 1.5, step=0.1) if poly_n_b == 5 else trial.suggest_float("fb_poly_sigma_b", 1.5, 2.0, step=0.1)
-    
-    flow_thresh_b = trial.suggest_float("flow_thresh_b", 100, 15000, log=True)
-    delay_b = trial.suggest_int("delay_b", 0, 10)
-    
-    cd_sl = best_s1["cd_same_lane"]
-    cd_sh = best_s1["cd_same_hand"]
-    cd_oh = best_s1["cd_other_hand"]
-
-    num_lanes = len(opt.lane_boundaries) - 1
-    l_weights = [1.0] * num_lanes
-    l_alphas = [{"top": 35, "bottom": 10}] * num_lanes
-
-    w_a = best_s1["fb_winsize_a"]
-    p_a = best_s1["fb_poly_n_a"]
-    ps_a = best_s1["fb_poly_sigma_a"]
-    cnn_t = best_s1["cnn_thresh"]
-
-    pred_list = opt.simulate_detection(w_a, p_a, ps_a, winsize_b, poly_n_b, poly_sigma_b, 
-                                      cnn_t, flow_thresh_b, 
-                                      0.25, 0.25, 0.15, 0.15, 0.1, 0.1,
-                                      cd_sl, cd_sh, cd_oh, delay_b,
-                                      l_weights, l_alphas, l_weights, l_alphas,
-                                      mode_focus="B")
-    
-    pred_b = [p for p in pred_list if p["mode"] == "B"]
-    
-    # ★ 変更: delay_b を正確に決定するため、列CERではなくタイミング特化指標で評価
-    pred_frames = [p["frame"] for p in pred_b]
-    gt_frames = [g["frame"] for g in gt_list_b]
-    return compute_timing_score(pred_frames, gt_frames, tolerance=5)
-
-def objective_stage3(trial, opt, best_s1, best_s2, gt_list_all):
-    num_lanes = len(opt.lane_boundaries) - 1
-    w_a, p_a, ps_a = best_s1["fb_winsize_a"], best_s1["fb_poly_n_a"], best_s1["fb_poly_sigma_a"]
-    w_b, p_b, ps_b = best_s2["fb_winsize_b"], best_s2["fb_poly_n_b"], best_s2["fb_poly_sigma_b"]
-    
-    cd_sl = best_s1["cd_same_lane"]
-    cd_sh = best_s1["cd_same_hand"]
-    cd_oh = best_s1["cd_other_hand"]
-    delay_b = best_s2["delay_b"]
-    
-    cnn_thresh = trial.suggest_float("cnn_thresh_s3", max(0.1, best_s1["cnn_thresh"] - 0.1), min(0.99, best_s1["cnn_thresh"] + 0.1))
-    flow_thresh_b = trial.suggest_float("flow_thresh_b_s3", best_s2["flow_thresh_b"] * 0.8, best_s2["flow_thresh_b"] * 1.2)
-
-    sr_top_L = trial.suggest_float("spill_ratio_top_L", 0.05, 0.40, step=0.05)
-    sr_top_R = trial.suggest_float("spill_ratio_top_R", 0.05, 0.40, step=0.05)
-    sr_bot_L = trial.suggest_float("spill_ratio_bottom_L", 0.05, 0.40, step=0.05)
-    sr_bot_R = trial.suggest_float("spill_ratio_bottom_R", 0.05, 0.40, step=0.05)
-    sr_mid_L = trial.suggest_float("spill_ratio_mid_L", 0.05, 0.20, step=0.05)
-    sr_mid_R = trial.suggest_float("spill_ratio_mid_R", 0.05, 0.20, step=0.05)
-
-    l_weights_a, l_alphas_a, l_weights_b, l_alphas_b = [], [], [], []
-    for i in range(num_lanes):
-        if i in [3, 4, 5, 6]:
-            w_a_L = trial.suggest_float(f"weight_a_L{i}", 0.5, 1.5)
-            a_top_a = trial.suggest_int(f"alpha_top_a_L{i}", 20, 45, step=5)
-            a_bot_a = trial.suggest_int(f"alpha_bot_a_L{i}", 5, 15, step=5)
-            w_b_L = trial.suggest_float(f"weight_b_L{i}", 0.5, 1.5)
-            a_top_b = trial.suggest_int(f"alpha_top_b_L{i}", 20, 45, step=5)
-            a_bot_b = trial.suggest_int(f"alpha_bot_b_L{i}", 5, 15, step=5)
-        else:
-            w_a_L = trial.suggest_float(f"weight_a_L{i}", 1.0, 3.0)
-            a_top_a = trial.suggest_int(f"alpha_top_a_L{i}", 30, 60, step=5)
-            a_bot_a = trial.suggest_int(f"alpha_bot_a_L{i}", 5, 20, step=5)
-            w_b_L = trial.suggest_float(f"weight_b_L{i}", 1.0, 3.0)
-            a_top_b = trial.suggest_int(f"alpha_top_b_L{i}", 30, 60, step=5)
-            a_bot_b = trial.suggest_int(f"alpha_bot_b_L{i}", 5, 20, step=5)
+        for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
+            # タイマー減少
+            cooldown_timers = np.maximum(0, cooldown_timers - 1)
             
-        l_weights_a.append(w_a_L); l_alphas_a.append({"top": a_top_a, "bottom": a_bot_a})
-        l_weights_b.append(w_b_L); l_alphas_b.append({"top": a_top_b, "bottom": a_bot_b})
+            # クールダウン中のレーンは候補から除外(0にする)
+            acts_A = w_acts_A[i].copy()
+            acts_B = w_acts_B[i].copy()
+            acts_A[cooldown_timers > 0] = 0
+            acts_B[cooldown_timers > 0] = 0
+            
+            is_cnn_hit = False
+            cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
+            if cnn_max > cnn_thresh:
+                val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
+                val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
+                if cnn_max >= val_prev and cnn_max > val_next:
+                    is_cnn_hit = True
 
-    pred_list = opt.simulate_detection(w_a, p_a, ps_a, w_b, p_b, ps_b, 
-                                      cnn_thresh, flow_thresh_b, 
-                                      sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R,
-                                      cd_sl, cd_sh, cd_oh, delay_b,
-                                      l_weights_a, l_alphas_a, l_weights_b, l_alphas_b,
-                                      mode_focus="hybrid")
-    
-    # Stage 3 は空間情報の微調整なので、Col CER (列エラー率) のまま
-    return compute_time_aware_col_cer(pred_list, gt_list_all)
+            is_hit = False
+            hit_lane = -1
+            final_mode = None
 
-def run_hybrid_optimization(test_target_num, max_trials_s1=200, patience_s1=30, max_trials_s2=200, patience_s2=30, max_trials_s3=500, patience_s3=50):
-    test_pt_file = f"dataset_{test_target_num}_processed.pt"
-    test_video_path, test_csv_path = f"./データ/{test_target_num}/video.MOV", f"./データ/{test_target_num}/dataset_{test_target_num}.csv"
-    if not os.path.exists(test_video_path): test_video_path = f"./データ/{test_target_num}/video.mp4"
+            if is_cnn_hit and mode_focus in ["A", "hybrid"]:
+                sum_act_L = np.sum(acts_A[0:5])
+                sum_act_R = np.sum(acts_A[5:11])
+                
+                if self.is_trk_L[i] and self.is_trk_R[i]:
+                    is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                else:
+                    is_screen_left_hit = sum_act_L > sum_act_R
+                
+                if is_screen_left_hit:
+                    # 選ばれた手のスコアが0でない場合のみヒットとする（全てクールダウン中なら棄却）
+                    if self.is_trk_L[i] and sum_act_L > 0:
+                        is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:5])), "A"
+                    else:
+                        is_cnn_hit = False
+                else:
+                    if self.is_trk_R[i] and sum_act_R > 0:
+                        hit_lane = 5 + int(np.argmax(acts_A[5:11]))
+                        is_hit, final_mode = True, "A"
+                    else:
+                        is_cnn_hit = False
 
-    print("\n=== ハイブリッド 3段階独立最適化開始 (早期終了つき) ===")
-    opt = core.HybridInferenceEngine(pt_file_path=test_pt_file, video_path=test_video_path, csv_path=test_csv_path)
-    optuna.logging.set_verbosity(optuna.logging.ERROR)
-    
-    gt_list_all, gt_list_b = build_gt_lists(opt)
+            if not is_cnn_hit and mode_focus in ["B", "hybrid"]:
+                hit_L, hit_R = False, False
+                lane_L, lane_R = -1, -1
+                
+                def is_flow_peak_B(lane):
+                    val = acts_B[lane] # クールダウン中は0になっている
+                    if val <= flow_thresh_b: return False
+                    # 前後フレームのピーク判定は生データ（クールダウン無視）で行う
+                    val_raw = w_acts_B[i, lane]
+                    val_prev = w_acts_B[i-1, lane] if i > 0 else 0
+                    val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
+                    return val_raw >= val_prev and val_raw > val_next
 
-    print(f"\n[Stage 1] モードA(CNN)専念の最適化 (Max Trials: {max_trials_s1}, Patience: {patience_s1})")
-    study1 = optuna.create_study(direction="minimize")
-    es_s1 = EarlyStoppingCallback(patience_s1)
-    def cb_s1(study, trial):
-        sys.stdout.write(f"\r  -> 探索中: {trial.number+1}/{max_trials_s1} | Best Timing Cost: {study.best_value:.4f} "); sys.stdout.flush()
-        es_s1(study, trial)
-    study1.optimize(lambda t: objective_stage1(t, opt), n_trials=max_trials_s1, callbacks=[cb_s1], gc_after_trial=True)
-    best_s1 = study1.best_params
-    print(f"\n  -> 完了！ Mode A ベスト Cost: {study1.best_value:.4f}")
+                if not self.is_trk_L[i]:
+                    lane_c = int(np.argmax(acts_B[0:5]))
+                    if is_flow_peak_B(lane_c):
+                        lane_L = lane_c
+                        hit_L = True
+                
+                if not self.is_trk_R[i]:
+                    lane_c = 5 + int(np.argmax(acts_B[5:11]))
+                    if is_flow_peak_B(lane_c):
+                        lane_R = lane_c
+                        hit_R = True
+                
+                if hit_L and hit_R:
+                    is_hit, hit_lane, final_mode = (True, lane_L, "B") if acts_B[lane_L] > acts_B[lane_R] else (True, lane_R, "B")
+                elif hit_L: is_hit, hit_lane, final_mode = True, lane_L, "B"
+                elif hit_R: is_hit, hit_lane, final_mode = True, lane_R, "B"
 
-    print(f"\n[Stage 2] モードB(Flow)専念の最適化 (Max Trials: {max_trials_s2}, Patience: {patience_s2})")
-    study2 = optuna.create_study(direction="minimize")
-    es_s2 = EarlyStoppingCallback(patience_s2)
-    def cb_s2(study, trial):
-        sys.stdout.write(f"\r  -> 探索中: {trial.number+1}/{max_trials_s2} | Best Timing Cost: {study.best_value:.4f} "); sys.stdout.flush()
-        es_s2(study, trial)
-    study2.optimize(lambda t: objective_stage2(t, opt, best_s1, gt_list_b), n_trials=max_trials_s2, callbacks=[cb_s2], gc_after_trial=True)
-    best_s2 = study2.best_params
-    print(f"\n  -> 完了！ Mode B ベスト Cost: {study2.best_value:.4f}")
+            if is_hit and hit_lane != -1:
+                # 割合計算等はマスク前の生データを用いる
+                w_acts_raw = w_acts_A[i] if final_mode == "A" else w_acts_B[i]
+                val = w_acts_raw[hit_lane]
+                r_left = (w_acts_raw[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
+                r_right = (w_acts_raw[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
+                
+                is_left_side = (hit_lane <= 4)
+                sr_top = sr_top_L if is_left_side else sr_top_R
+                sr_bot = sr_bot_L if is_left_side else sr_bot_R
+                sr_mid = sr_mid_L if is_left_side else sr_mid_R
+                
+                if r_left > sr_top and r_left > r_right: row = "top"
+                elif r_right > sr_bot and r_right > r_left: row = "bottom"
+                elif r_left <= sr_mid and r_right <= sr_mid: row = "middle"
+                else:
+                    d_top, d_bot, d_mid = abs(r_left - sr_top), abs(r_right - sr_bot), abs(max(r_left, r_right) - sr_mid)
+                    min_d = min(d_top, d_bot, d_mid)
+                    if min_d == d_top: row = "top"
+                    elif min_d == d_bot: row = "bottom"
+                    else: row = "middle"
+                    
+                key_idx = 10 - hit_lane
+                key = KEYMAP[row].get(key_idx, "")
+                if key and key not in IGNORE_KEYS:
+                    # モードBの場合、delay_b を加算して検知フレームを遅らせる
+                    out_frame = i + delay_b if final_mode == "B" else i
+                    pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode})
+                    
+                    # 打鍵したレーンと手に基づいてクールダウンを適用
+                    hit_is_left = (hit_lane <= 4)
+                    for l in range(num_lanes):
+                        l_is_left = (l <= 4)
+                        if l == hit_lane:
+                            cooldown_timers[l] = max(cooldown_timers[l], cd_same_lane)
+                        elif l_is_left == hit_is_left:
+                            cooldown_timers[l] = max(cooldown_timers[l], cd_same_hand)
+                        else:
+                            cooldown_timers[l] = max(cooldown_timers[l], cd_other_hand)
 
-    print(f"\n[Stage 3] 統合 & 空間・漏れ率の微調整 (Max Trials: {max_trials_s3}, Patience: {patience_s3})")
-    study3 = optuna.create_study(direction="minimize")
-    es_s3 = EarlyStoppingCallback(patience_s3)
-    def cb_s3(study, trial):
-        sys.stdout.write(f"\r  -> 探索中: {trial.number+1}/{max_trials_s3} | Best Time-Aware Col CER: {study.best_value:.2%} "); sys.stdout.flush()
-        es_s3(study, trial)
-    study3.optimize(lambda t: objective_stage3(t, opt, best_s1, best_s2, gt_list_all), n_trials=max_trials_s3, callbacks=[cb_s3], gc_after_trial=True)
-
-    p3 = study3.best_params
-    num_lanes = len(opt.lane_boundaries) - 1
-    weights_a = [round(p3[f"weight_a_L{i}"], 3) for i in range(num_lanes)]
-    alphas_a = [{"top": p3[f"alpha_top_a_L{i}"], "bottom": p3[f"alpha_bot_a_L{i}"]} for i in range(num_lanes)]
-    weights_b = [round(p3[f"weight_b_L{i}"], 3) for i in range(num_lanes)]
-    alphas_b = [{"top": p3[f"alpha_top_b_L{i}"], "bottom": p3[f"alpha_bot_b_L{i}"]} for i in range(num_lanes)]
-
-    print("\n\n===========================================")
-    print(" 🎯 3段階 最適化が完了しました！")
-    print(f" 最終 Time-Aware Col CER: {study3.best_value:.2%}\n")
-    print("BEST_PARAMS = {")
-    print(f"\"spill_ratio_top_L\": {round(p3['spill_ratio_top_L'], 3)},")
-    print(f"\"spill_ratio_top_R\": {round(p3['spill_ratio_top_R'], 3)},")
-    print(f"\"spill_ratio_bottom_L\": {round(p3['spill_ratio_bottom_L'], 3)},")
-    print(f"\"spill_ratio_bottom_R\": {round(p3['spill_ratio_bottom_R'], 3)},")
-    print(f"\"spill_ratio_mid_L\": {round(p3['spill_ratio_mid_L'], 3)},")
-    print(f"\"spill_ratio_mid_R\": {round(p3['spill_ratio_mid_R'], 3)},")
-    print(f"\"cd_same_lane\": {best_s1['cd_same_lane']},")
-    print(f"\"cd_same_hand\": {best_s1['cd_same_hand']},")
-    print(f"\"cd_other_hand\": {best_s1['cd_other_hand']},")
-    print(f"\"delay_b\": {best_s2['delay_b']},")
-    print("\"mode_a\": {")
-    print(f"\"fb_winsize\": {best_s1['fb_winsize_a']}, \"fb_poly_n\": {best_s1['fb_poly_n_a']}, \"fb_poly_sigma\": {round(best_s1['fb_poly_sigma_a'], 3)}, \"cnn_thresh\": {round(p3['cnn_thresh_s3'], 3)},")
-    print(f"\"lane_weights\": {weights_a}, \n\"lane_alphas\": {alphas_a}")
-    print("}, \n\"mode_b\": {")
-    print(f"\"fb_winsize\": {best_s2['fb_winsize_b']}, \"fb_poly_n\": {best_s2['fb_poly_n_b']}, \"fb_poly_sigma\": {round(best_s2['fb_poly_sigma_b'], 3)}, \"flow_thresh\": {round(p3['flow_thresh_b_s3'], 1)},")
-    print(f"\"lane_weights\": {weights_b}, \n\"lane_alphas\": {alphas_b}")
-    print("}\n}")
-    return study3.best_params
-
-if __name__ == "__main__":
-    run_hybrid_optimization("999")
+        # モードBのディレイ追加により順番が前後する可能性があるため、フレーム番号でソート
+        pred_list.sort(key=lambda x: x["frame"])
+        return pred_list
