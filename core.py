@@ -174,22 +174,6 @@ def compute_cer(pred_seq: str, gt_seq: str) -> float:
             d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
     return float(d[len(pred_seq)][len(gt_seq)] / max(len(gt_seq), 1))
 
-def compute_timing_f1(pred_frames, gt_frames, tolerance=5):
-    matched_gts, matched_preds = set(), set()
-    for gt in gt_frames:
-        best_pred, min_diff = -1, float('inf')
-        for p in pred_frames:
-            if p in matched_preds: continue
-            diff = abs(p - gt)
-            if diff <= tolerance and diff < min_diff:
-                min_diff, best_pred = diff, p
-        if best_pred != -1:
-            matched_gts.add(gt); matched_preds.add(best_pred)
-            
-    total_gt, total_pred = max(len(gt_frames), 1), max(len(pred_frames), 1)
-    recall, precision = len(matched_gts) / total_gt, len(matched_gts) / total_pred
-    return (2 * precision * recall) / max(precision + recall, 1e-5)
-
 class HybridInferenceEngine:
     def __init__(self, pt_file_path, video_path, csv_path, cnn_model_path="keystroke_model.pth", max_alpha=80):
         self.pt_file_path = pt_file_path
@@ -397,8 +381,7 @@ class HybridInferenceEngine:
                         is_cnn_hit = False
                 else:
                     if self.is_trk_R[i] and sum_act_R > 0:
-                        hit_lane = 5 + int(np.argmax(acts_A[5:11])),
-                        hit_lane = hit_lane[0] if isinstance(hit_lane, tuple) else hit_lane
+                        hit_lane = 5 + int(np.argmax(acts_A[5:11])) # ★ タプル化バグ修正
                         is_hit, final_mode = True, "A"
                     else:
                         is_cnn_hit = False
@@ -412,7 +395,6 @@ class HybridInferenceEngine:
                     if val <= flow_thresh_b: return False
                     val_prev = acts_B[lane] if i > 0 else 0
                     val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
-                    # ピーク判定は通常通り行う
                     return val >= val_prev and val > val_next
 
                 if not self.is_trk_L[i]:
@@ -432,12 +414,8 @@ class HybridInferenceEngine:
                 elif hit_L: is_hit, hit_lane, final_mode = True, lane_L, "B"
                 elif hit_R: is_hit, hit_lane, final_mode = True, lane_R, "B"
 
-            # ★ 修正点: ピーク検出したあとに「クールダウン中でないか」を判定
             if is_hit and hit_lane != -1:
-                if cooldown_timers[hit_lane] > 0:
-                    is_hit = False # クールダウン中なら見送り
-
-            if is_hit and hit_lane != -1:
+                # ★ 行(row)の判定をクールダウンによる棄却前に行う
                 w_acts_raw = acts_A if final_mode == "A" else acts_B
                 val = w_acts_raw[hit_lane]
                 r_left = (w_acts_raw[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
@@ -460,19 +438,26 @@ class HybridInferenceEngine:
                     
                 key_idx = 10 - hit_lane
                 key = KEYMAP[row].get(key_idx, "")
+                
                 if key and key not in IGNORE_KEYS:
                     out_frame = i + delay_b if final_mode == "B" else i
-                    pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode})
                     
-                    hit_is_left = (hit_lane <= 4)
-                    for l in range(num_lanes):
-                        l_is_left = (l <= 4)
-                        if l == hit_lane:
-                            cooldown_timers[l] = max(cooldown_timers[l], cd_same_lane)
-                        elif l_is_left == hit_is_left:
-                            cooldown_timers[l] = max(cooldown_timers[l], cd_same_hand)
-                        else:
-                            cooldown_timers[l] = max(cooldown_timers[l], cd_other_hand)
+                    # ★ クールダウンで弾かれた場合も「is_blocked=True」として記録
+                    if cooldown_timers[hit_lane] > 0:
+                        pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode, "is_blocked": True})
+                        is_hit = False # 以降の打鍵処理（タイマーリセット等）は行わない
+                    else:
+                        pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode, "is_blocked": False})
+                        # クールダウンタイマーの更新
+                        hit_is_left = (hit_lane <= 4)
+                        for l in range(num_lanes):
+                            l_is_left = (l <= 4)
+                            if l == hit_lane:
+                                cooldown_timers[l] = max(cooldown_timers[l], cd_same_lane)
+                            elif l_is_left == hit_is_left:
+                                cooldown_timers[l] = max(cooldown_timers[l], cd_same_hand)
+                            else:
+                                cooldown_timers[l] = max(cooldown_timers[l], cd_other_hand)
 
         pred_list.sort(key=lambda x: x["frame"])
         return pred_list
