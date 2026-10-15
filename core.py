@@ -317,7 +317,7 @@ class HybridInferenceEngine:
     def simulate_detection(self, winsize_a, poly_n_a, poly_sigma_a, winsize_b, poly_n_b, poly_sigma_b, 
                            cnn_thresh, flow_thresh_b, 
                            sr_top_L, sr_top_R, sr_bot_L, sr_bot_R, sr_mid_L, sr_mid_R,
-                           cd_same_lane, cd_same_hand, cd_other_hand, delay_b, # ★ クールダウン分割＆ディレイ追加
+                           cd_same_lane, cd_same_hand, cd_other_hand, delay_b,
                            lane_weights_a, lane_alphas_a, lane_weights_b, lane_alphas_b,
                            mode_focus="hybrid"):
         
@@ -330,8 +330,6 @@ class HybridInferenceEngine:
         
         w_acts_A = np.zeros((min_frames, num_lanes))
         w_acts_B = np.zeros((min_frames, num_lanes))
-        
-        # 11レーン独立のクールダウンタイマー
         cooldown_timers = np.zeros(num_lanes, dtype=int)
         
         for i in range(min_frames):
@@ -366,14 +364,10 @@ class HybridInferenceEngine:
                         w_acts_B[i, j] = (np.sum(masked_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_b[j]
 
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
-            # タイマー減少
             cooldown_timers = np.maximum(0, cooldown_timers - 1)
             
-            # クールダウン中のレーンは候補から除外(0にする)
-            acts_A = w_acts_A[i].copy()
-            acts_B = w_acts_B[i].copy()
-            acts_A[cooldown_timers > 0] = 0
-            acts_B[cooldown_timers > 0] = 0
+            acts_A = w_acts_A[i]
+            acts_B = w_acts_B[i]
             
             is_cnn_hit = False
             cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
@@ -397,14 +391,14 @@ class HybridInferenceEngine:
                     is_screen_left_hit = sum_act_L > sum_act_R
                 
                 if is_screen_left_hit:
-                    # 選ばれた手のスコアが0でない場合のみヒットとする（全てクールダウン中なら棄却）
                     if self.is_trk_L[i] and sum_act_L > 0:
                         is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:5])), "A"
                     else:
                         is_cnn_hit = False
                 else:
                     if self.is_trk_R[i] and sum_act_R > 0:
-                        hit_lane = 5 + int(np.argmax(acts_A[5:11]))
+                        hit_lane = 5 + int(np.argmax(acts_A[5:11])),
+                        hit_lane = hit_lane[0] if isinstance(hit_lane, tuple) else hit_lane
                         is_hit, final_mode = True, "A"
                     else:
                         is_cnn_hit = False
@@ -414,13 +408,12 @@ class HybridInferenceEngine:
                 lane_L, lane_R = -1, -1
                 
                 def is_flow_peak_B(lane):
-                    val = acts_B[lane] # クールダウン中は0になっている
+                    val = acts_B[lane]
                     if val <= flow_thresh_b: return False
-                    # 前後フレームのピーク判定は生データ（クールダウン無視）で行う
-                    val_raw = w_acts_B[i, lane]
-                    val_prev = w_acts_B[i-1, lane] if i > 0 else 0
+                    val_prev = acts_B[lane] if i > 0 else 0
                     val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
-                    return val_raw >= val_prev and val_raw > val_next
+                    # ピーク判定は通常通り行う
+                    return val >= val_prev and val > val_next
 
                 if not self.is_trk_L[i]:
                     lane_c = int(np.argmax(acts_B[0:5]))
@@ -439,9 +432,13 @@ class HybridInferenceEngine:
                 elif hit_L: is_hit, hit_lane, final_mode = True, lane_L, "B"
                 elif hit_R: is_hit, hit_lane, final_mode = True, lane_R, "B"
 
+            # ★ 修正点: ピーク検出したあとに「クールダウン中でないか」を判定
             if is_hit and hit_lane != -1:
-                # 割合計算等はマスク前の生データを用いる
-                w_acts_raw = w_acts_A[i] if final_mode == "A" else w_acts_B[i]
+                if cooldown_timers[hit_lane] > 0:
+                    is_hit = False # クールダウン中なら見送り
+
+            if is_hit and hit_lane != -1:
+                w_acts_raw = acts_A if final_mode == "A" else acts_B
                 val = w_acts_raw[hit_lane]
                 r_left = (w_acts_raw[hit_lane - 1] if hit_lane > 0 else 0) / val if val > 1e-5 else 0
                 r_right = (w_acts_raw[hit_lane + 1] if hit_lane < num_lanes - 1 else 0) / val if val > 1e-5 else 0
@@ -464,11 +461,9 @@ class HybridInferenceEngine:
                 key_idx = 10 - hit_lane
                 key = KEYMAP[row].get(key_idx, "")
                 if key and key not in IGNORE_KEYS:
-                    # モードBの場合、delay_b を加算して検知フレームを遅らせる
                     out_frame = i + delay_b if final_mode == "B" else i
                     pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode})
                     
-                    # 打鍵したレーンと手に基づいてクールダウンを適用
                     hit_is_left = (hit_lane <= 4)
                     for l in range(num_lanes):
                         l_is_left = (l <= 4)
@@ -479,6 +474,5 @@ class HybridInferenceEngine:
                         else:
                             cooldown_timers[l] = max(cooldown_timers[l], cd_other_hand)
 
-        # モードBのディレイ追加により順番が前後する可能性があるため、フレーム番号でソート
         pred_list.sort(key=lambda x: x["frame"])
         return pred_list
