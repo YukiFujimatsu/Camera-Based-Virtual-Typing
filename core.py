@@ -369,7 +369,10 @@ class HybridInferenceEngine:
                 sum_act_L = np.sum(acts_A[0:5])
                 sum_act_R = np.sum(acts_A[5:11])
                 
-                is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                if self.is_trk_L[i] and self.is_trk_R[i]:
+                    is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                else:
+                    is_screen_left_hit = sum_act_L > sum_act_R
                 
                 if is_screen_left_hit:
                     if self.is_trk_L[i] and sum_act_L > 0:
