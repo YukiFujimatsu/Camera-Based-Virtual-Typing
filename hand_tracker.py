@@ -4,6 +4,8 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+# hand_tracker.py
+
 class HandLandmarkExtractor:
     def __init__(self, model_path="hand_landmarker.task"):
         base_options = python.BaseOptions(model_asset_path=model_path)
@@ -13,8 +15,10 @@ class HandLandmarkExtractor:
             min_hand_detection_confidence=0.7
         )
         self.detector = vision.HandLandmarker.create_from_options(options)
+        self.mid_x = 0.5  # ★ 追加: 両手追跡時の中心X座標（EMA更新用）
 
     def process_frame(self, frame):
+        H, W = frame.shape[:2]
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
         results = self.detector.detect(mp_image)
@@ -22,15 +26,19 @@ class HandLandmarkExtractor:
         if not results.hand_landmarks:
             return None
 
-        # 手首(0) のX座標で左右をソート
-        sorted_hands = sorted(results.hand_landmarks, key=lambda lm: lm[0].x)
-        
+        hands = results.hand_landmarks
+        if len(hands) >= 2:
+            hands = sorted(hands, key=lambda lm: lm[0].x)[:2]
+            slots = [0, 1]
+            self.mid_x = 0.95 * self.mid_x + 0.05 * ((hands[0][0].x + hands[1][0].x) / 2.0)
+        else:
+            slots = [0 if hands[0][0].x < self.mid_x else 1]
+
         combined_pts = np.zeros((42, 3))
-        for idx, hand_landmarks in enumerate(sorted_hands[:2]):
-            pts = np.array([[lm.x, lm.y, lm.z] for lm in hand_landmarks])
-            norm_pts = self._normalize_landmarks(pts)
-            start_idx = idx * 21
-            combined_pts[start_idx : start_idx + 21] = norm_pts
+        for slot, lm in zip(slots, hands):
+            pts = np.array([[p.x * W, p.y * H, p.z * W] for p in lm])
+            start_idx = slot * 21
+            combined_pts[start_idx : start_idx + 21] = self._normalize_landmarks(pts)
 
         return combined_pts
 

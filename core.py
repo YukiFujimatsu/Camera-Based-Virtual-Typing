@@ -9,6 +9,24 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 from train_model import KeystrokeImpactNet
 
+ALIAS = {
+    "semicolon": ";", "slash": "/", "comma": ",", "period": ".",
+    "shiftleft": "shift", "shiftright": "shift"
+}
+
+def normalize_key(raw):
+    k = str(raw).lower().strip()
+    if k.startswith("key"): k = k[3:]
+    return ALIAS.get(k, k)
+
+# 物理右手（画面左）の担当キー
+RIGHT_HAND_KEYS = {"y", "u", "i", "o", "p", "backspace", "h", "j", "k", "l", ";", "enter", "n", "m", ",", ".", "/"}
+def get_key_phys_side(clean_k):
+    return "R" if clean_k in RIGHT_HAND_KEYS else "L"
+
+def lane_is_screen_left(j): 
+    return j <= 5  # ★ 修正: 画面左(物理右手)はレーン0〜5(y,h,nまで)
+
 IGNORE_KEYS = {"enter", "backspace", "space", "shift", "capslock", "tab", "ctrl", "alt", "minus"}
 
 KEYMAP = {
@@ -227,17 +245,27 @@ class HybridInferenceEngine:
         self.cnn_T_L, self.cnn_T_R, self.is_trk_L, self.is_trk_R = self._preload_cnn_scores()
         print("  -> CNNスコアのロード完了。")
 
+        self.gt_list = []
+        for _, r in eval_df[eval_df['is_impact'] == 1].iterrows():
+            k_str = str(r['pressed_key'])
+            if k_str == 'None' or k_str.lower() == 'nan': continue
+            for raw_k in k_str.split("|"):
+                clean_k = normalize_key(raw_k)
+                if clean_k and clean_k not in IGNORE_KEYS:
+                    self.gt_list.append({"frame": int(r['frame_id']), "key": clean_k})
+
         self.gt_frames_mode_a = []
         self.gt_seq_mode_b = ""
-        for _, row in filtered_gt.iterrows():
-            f = int(row['frame_id'])
-            key = str(row['pressed_key'])
-            lanes = TOLERANT_LANE_MAP.get(key, [5])
-            phys_side = "L" if sum(lanes) / len(lanes) <= 4.5 else "R"
-            if f < len(self.cnn_T_L) and ((phys_side == "L" and self.is_trk_R[f]) or (phys_side == "R" and self.is_trk_L[f])):
+        for g in self.gt_list:
+            f = g["frame"]
+            side = get_key_phys_side(g["key"])
+            # 物理左手(L)打鍵時に画面右(is_trk_R)が追跡されているか、物理右手(R)打鍵時に画面左(is_trk_L)が追跡されているか
+            is_tracked = (side == "L" and self.is_trk_R[f]) if f < len(self.is_trk_R) else False
+            is_tracked = is_tracked or ((side == "R" and self.is_trk_L[f]) if f < len(self.is_trk_L) else False)
+            if is_tracked:
                 self.gt_frames_mode_a.append(f)
             else:
-                self.gt_seq_mode_b += key
+                self.gt_seq_mode_b += g["key"]
 
     def _preload_cnn_scores(self, cnn_model_path=None):
         if cnn_model_path is None: cnn_model_path = self.cnn_model_path
@@ -319,8 +347,9 @@ class HybridInferenceEngine:
         for i in range(min_frames):
             curr_mask = self.skin_masks[i + 1] 
             for j in range(num_lanes):
-                use_mode_a = self.is_trk_L[i] if j <= 4 else self.is_trk_R[i]
-                
+                # ★ 修正: レーン0-5は画面左の手(is_trk_L)、6-10は画面右の手(is_trk_R)を参照
+                use_mode_a = self.is_trk_L[i] if lane_is_screen_left(j) else self.is_trk_R[i]
+
                 if use_mode_a and raw_flow_a is not None:
                     a_top, a_bot = lane_alphas_a[j]["top"], lane_alphas_a[j]["bottom"]
                     r_min = max(0, (self.anchor_y - a_top) - self.base_y_min)
@@ -347,10 +376,14 @@ class HybridInferenceEngine:
                     if active_area > 0:
                         w_acts_B[i, j] = (np.sum(masked_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_b[j]
 
+        LAG_A, W_A = delay_b, 2  # ★ Mode A用の時間遡り窓(初期値はdelay_bと同期)
+
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             cooldown_timers = np.maximum(0, cooldown_timers - 1)
             
-            acts_A = w_acts_A[i]
+            # ★ 修正: Mode A は打鍵前(i - LAG_A)のフローをウィンドウ積分して参照
+            lo_a, hi_a = max(0, i - LAG_A - W_A), min(min_frames, i - LAG_A + W_A + 1)
+            acts_A = w_acts_A[lo_a:hi_a].sum(axis=0) if hi_a > lo_a else w_acts_A[i]
             acts_B = w_acts_B[i]
             
             is_cnn_hit = False
@@ -366,8 +399,9 @@ class HybridInferenceEngine:
             final_mode = None
 
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                sum_act_L = np.sum(acts_A[0:5])
-                sum_act_R = np.sum(acts_A[5:11])
+                # ★ 修正: 分割を 0:6 (0〜5) と 6:11 (6〜10) に変更
+                sum_act_L = np.sum(acts_A[0:6])
+                sum_act_R = np.sum(acts_A[6:11])
                 
                 if self.is_trk_L[i] and self.is_trk_R[i]:
                     is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
@@ -376,12 +410,12 @@ class HybridInferenceEngine:
                 
                 if is_screen_left_hit:
                     if self.is_trk_L[i] and sum_act_L > 0:
-                        is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:5])), "A"
+                        is_hit, hit_lane, final_mode = True, int(np.argmax(acts_A[0:6])), "A"
                     else:
                         is_cnn_hit = False
                 else:
                     if self.is_trk_R[i] and sum_act_R > 0:
-                        hit_lane = 5 + int(np.argmax(acts_A[5:11]))
+                        hit_lane = 6 + int(np.argmax(acts_A[6:11]))
                         is_hit, final_mode = True, "A"
                     else:
                         is_cnn_hit = False
@@ -393,18 +427,19 @@ class HybridInferenceEngine:
                 def is_flow_peak_B(lane):
                     val = acts_B[lane]
                     if val <= flow_thresh_b: return False
-                    val_prev = acts_B[lane] if i > 0 else 0
+                    # ★ 修正: val_prev が自分自身になっていたバグを修正
+                    val_prev = w_acts_B[i-1, lane] if i > 0 else 0
                     val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
                     return val >= val_prev and val > val_next
 
                 if not self.is_trk_L[i]:
-                    lane_c = int(np.argmax(acts_B[0:5]))
+                    lane_c = int(np.argmax(acts_B[0:6]))
                     if is_flow_peak_B(lane_c):
                         lane_L = lane_c
                         hit_L = True
                 
                 if not self.is_trk_R[i]:
-                    lane_c = 5 + int(np.argmax(acts_B[5:11]))
+                    lane_c = 6 + int(np.argmax(acts_B[6:11]))
                     if is_flow_peak_B(lane_c):
                         lane_R = lane_c
                         hit_R = True
@@ -449,9 +484,9 @@ class HybridInferenceEngine:
                     else:
                         pred_list.append({"frame": out_frame, "key": key, "lane": hit_lane, "mode": final_mode, "is_blocked": False})
                         # クールダウンタイマーの更新
-                        hit_is_left = (hit_lane <= 4)
+                        hit_is_left = lane_is_screen_left(hit_lane)
                         for l in range(num_lanes):
-                            l_is_left = (l <= 4)
+                            l_is_left = lane_is_screen_left(l)
                             if l == hit_lane:
                                 cooldown_timers[l] = max(cooldown_timers[l], cd_same_lane)
                             elif l_is_left == hit_is_left:
