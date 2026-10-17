@@ -381,9 +381,8 @@ class HybridInferenceEngine:
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             cooldown_timers = np.maximum(0, cooldown_timers - 1)
             
-            # ★ 修正: Mode A は打鍵前(i - LAG_A)のフローをウィンドウ積分して参照
             lo_a, hi_a = max(0, i - LAG_A - W_A), min(min_frames, i - LAG_A + W_A + 1)
-            acts_A = w_acts_A[lo_a:hi_a].sum(axis=0) if hi_a > lo_a else w_acts_A[i]
+            acts_A = w_acts_A[lo_a:hi_a].mean(axis=0) if hi_a > lo_a else w_acts_A[i]
             acts_B = w_acts_B[i]
             
             is_cnn_hit = False
@@ -427,21 +426,21 @@ class HybridInferenceEngine:
                 def is_flow_peak_B(lane):
                     val = acts_B[lane]
                     if val <= flow_thresh_b: return False
-                    # ★ 修正: val_prev が自分自身になっていたバグを修正
                     val_prev = w_acts_B[i-1, lane] if i > 0 else 0
                     val_next = w_acts_B[i+1, lane] if i < min_frames - 1 else 0
                     return val >= val_prev and val > val_next
 
+                # ★ 修正後: 全レーンを走査し、ピークを迎えているレーン候補から最大値を選択
                 if not self.is_trk_L[i]:
-                    lane_c = int(np.argmax(acts_B[0:6]))
-                    if is_flow_peak_B(lane_c):
-                        lane_L = lane_c
+                    peaks_L = [l for l in range(0, 6) if is_flow_peak_B(l)]
+                    if peaks_L:
+                        lane_L = max(peaks_L, key=lambda l: acts_B[l])
                         hit_L = True
                 
                 if not self.is_trk_R[i]:
-                    lane_c = 6 + int(np.argmax(acts_B[6:11]))
-                    if is_flow_peak_B(lane_c):
-                        lane_R = lane_c
+                    peaks_R = [l for l in range(6, 11) if is_flow_peak_B(l)]
+                    if peaks_R:
+                        lane_R = max(peaks_R, key=lambda l: acts_B[l])
                         hit_R = True
                 
                 if hit_L and hit_R:
