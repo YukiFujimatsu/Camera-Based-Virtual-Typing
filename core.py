@@ -271,6 +271,9 @@ class HybridInferenceEngine:
         if cnn_model_path is None: cnn_model_path = self.cnn_model_path
         data = torch.load(self.pt_file_path, weights_only=False)
         X_all_L, X_all_R = data['X_all_L'], data['X_all_R']
+        is_trk_L = data['valid_L'].numpy()
+        is_trk_R = data['valid_R'].numpy()
+        
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
         past_frames, future_frames = 10, 3
@@ -282,29 +285,39 @@ class HybridInferenceEngine:
         total_frames = len(X_all_L)
         cnn_T_L, cnn_T_R = np.zeros(total_frames), np.zeros(total_frames)
         
-        windows_L = [X_all_L[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
-        windows_R = [X_all_R[i - past_frames : i + future_frames + 1] for i in range(past_frames, total_frames - future_frames)]
+        def is_window_valid(valid_arr, center_idx):
+            return np.all(valid_arr[center_idx - past_frames : center_idx + future_frames + 1])
+
+        # ★ 窓内に無効フレームがないインデックスだけ抽出して推論
+        valid_idx_L = [i for i in range(past_frames, total_frames - future_frames) if is_window_valid(is_trk_L, i)]
+        valid_idx_R = [i for i in range(past_frames, total_frames - future_frames) if is_window_valid(is_trk_R, i)]
         
-        if len(windows_L) > 0:
-            from torch.utils.data import DataLoader, TensorDataset
-            dataset_L = TensorDataset(torch.stack(windows_L))
+        from torch.utils.data import DataLoader, TensorDataset
+        
+        if valid_idx_L:
+            windows_L = torch.stack([X_all_L[i - past_frames : i + future_frames + 1] for i in valid_idx_L])
+            dataset_L = TensorDataset(windows_L)
             loader_L = DataLoader(dataset_L, batch_size=256, shuffle=False)
             probs_L = []
             with torch.no_grad():
                 for batch in loader_L:
                     probs_L.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
-            cnn_T_L[past_frames : past_frames + len(windows_L)] = np.concatenate(probs_L).flatten()
-            
-            dataset_R = TensorDataset(torch.stack(windows_R))
+            probs_L_flat = np.concatenate(probs_L).flatten()
+            for k, idx in enumerate(valid_idx_L):
+                cnn_T_L[idx] = probs_L_flat[k]
+                
+        if valid_idx_R:
+            windows_R = torch.stack([X_all_R[i - past_frames : i + future_frames + 1] for i in valid_idx_R])
+            dataset_R = TensorDataset(windows_R)
             loader_R = DataLoader(dataset_R, batch_size=256, shuffle=False)
             probs_R = []
             with torch.no_grad():
                 for batch in loader_R:
                     probs_R.append(torch.sigmoid(model(batch[0].to(device))).cpu().numpy())
-            cnn_T_R[past_frames : past_frames + len(windows_R)] = np.concatenate(probs_R).flatten()
+            probs_R_flat = np.concatenate(probs_R).flatten()
+            for k, idx in enumerate(valid_idx_R):
+                cnn_T_R[idx] = probs_R_flat[k]
 
-        is_trk_L = data['valid_L'].numpy()
-        is_trk_R = data['valid_R'].numpy()
         return cnn_T_L, cnn_T_R, is_trk_L, is_trk_R
 
     def get_or_build_raw_flow(self, winsize, poly_n, poly_sigma):
@@ -376,21 +389,31 @@ class HybridInferenceEngine:
                     if active_area > 0:
                         w_acts_B[i, j] = (np.sum(masked_flow, dtype=np.float32) / np.sqrt(active_area)) * lane_weights_b[j]
 
-        LAG_A, W_A = delay_b, 2  # ★ Mode A用の時間遡り窓(初期値はdelay_bと同期)
+        LAG_A, W_A = delay_b, 2  
 
         for i in range(self.eval_start, min(self.eval_end + 1, min_frames)):
             cooldown_timers = np.maximum(0, cooldown_timers - 1)
             
-            # ★ 修正: Mode A は打鍵前(i - LAG_A)のフローをウィンドウ積分して参照
             lo_a, hi_a = max(0, i - LAG_A - W_A), min(min_frames, i - LAG_A + W_A + 1)
             acts_A = w_acts_A[lo_a:hi_a].sum(axis=0) if hi_a > lo_a else w_acts_A[i]
             acts_B = w_acts_B[i]
             
+            # ★ 修正: is_trkでゲートしてからスコアを取得
+            cnn_score_L = self.cnn_T_L[i] if self.is_trk_L[i] else 0.0
+            cnn_score_R = self.cnn_T_R[i] if self.is_trk_R[i] else 0.0
+            cnn_max = max(cnn_score_L, cnn_score_R)
+            
             is_cnn_hit = False
-            cnn_max = max(self.cnn_T_L[i], self.cnn_T_R[i])
             if cnn_max > cnn_thresh:
-                val_prev = max(self.cnn_T_L[i-1], self.cnn_T_R[i-1]) if i > 0 else 0
-                val_next = max(self.cnn_T_L[i+1], self.cnn_T_R[i+1]) if i < len(self.cnn_T_L)-1 else 0
+                # 前後のフレームもゲートしてピーク判定
+                cnn_prev_L = self.cnn_T_L[i-1] if (i > 0 and self.is_trk_L[i-1]) else 0.0
+                cnn_prev_R = self.cnn_T_R[i-1] if (i > 0 and self.is_trk_R[i-1]) else 0.0
+                val_prev = max(cnn_prev_L, cnn_prev_R)
+                
+                cnn_next_L = self.cnn_T_L[i+1] if (i < min_frames-1 and self.is_trk_L[i+1]) else 0.0
+                cnn_next_R = self.cnn_T_R[i+1] if (i < min_frames-1 and self.is_trk_R[i+1]) else 0.0
+                val_next = max(cnn_next_L, cnn_next_R)
+                
                 if cnn_max >= val_prev and cnn_max > val_next:
                     is_cnn_hit = True
 
@@ -399,12 +422,11 @@ class HybridInferenceEngine:
             final_mode = None
 
             if is_cnn_hit and mode_focus in ["A", "hybrid"]:
-                # ★ 修正: 分割を 0:6 (0〜5) と 6:11 (6〜10) に変更
                 sum_act_L = np.sum(acts_A[0:6])
                 sum_act_R = np.sum(acts_A[6:11])
                 
                 if self.is_trk_L[i] and self.is_trk_R[i]:
-                    is_screen_left_hit = self.cnn_T_L[i] > self.cnn_T_R[i]
+                    is_screen_left_hit = cnn_score_L > cnn_score_R
                 else:
                     is_screen_left_hit = sum_act_L > sum_act_R
                 
