@@ -144,15 +144,18 @@ class OpticalFlowInferenceEngine:
         self.eval_start = min(all_gt_frames) if all_gt_frames else 0
         self.eval_end = max(all_gt_frames) if all_gt_frames else 0
         
-        self.gt_list = []
+        self.gt_list, self.ignored_list = [], []
         eval_df = self.gt_df[(self.gt_df['frame_id'] >= self.eval_start) & (self.gt_df['frame_id'] <= self.eval_end)]
         for _, r in eval_df[eval_df['is_impact'] == 1].iterrows():
             k_str = str(r['pressed_key'])
             if k_str == 'None' or k_str.lower() == 'nan': continue
             for raw_k in k_str.split("|"):
-                clean_k = normalize_key(raw_k)
-                if clean_k and clean_k not in IGNORE_KEYS:
-                    self.gt_list.append({"frame": int(r['frame_id']), "key": clean_k})
+                k = normalize_key(raw_k)
+                if not k: continue
+                if k in IGNORE_KEYS:
+                    self.ignored_list.append({"frame": int(r['frame_id']), "key": k})
+                else:
+                    self.gt_list.append({"frame": int(r['frame_id']), "key": k})
         
         self.flow_caches = {}
         self.MAX_CACHE_SIZE = 4 
@@ -221,47 +224,55 @@ class OpticalFlowInferenceEngine:
 
     def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
                            cd_same_lane, cd_same_hand, cd_other_hand, delay,
-                           lane_weights, lane_alphas):
+                           lane_weights, lane_alphas, echo_ratio=float("inf")):
         acts = self._compute_lane_acts(winsize, poly_n, poly_sigma, lane_weights, lane_alphas)
-        n_frames, num_lanes = acts.shape
-        cooldown = np.zeros(num_lanes, dtype=int)
-        pred_list = []
-
-        def is_peak(i, lane):
-            v = acts[i, lane]
-            if v <= flow_thresh: return False
-            prev = acts[i - 1, lane] if i > 0 else 0
-            nxt  = acts[i + 1, lane] if i < n_frames - 1 else 0
-            return v >= prev and v > nxt
-
+        
         start = max(0, self.eval_start - delay - 2)
-        end = min(self.eval_end + 1, n_frames)
+        end = min(self.eval_end + 1, acts.shape[0])
+        n_frames, L = acts.shape
+        
+        # ② ピーク判定を argmax より先に全レーンで行う
+        prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
+        nxt  = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
+        peak = (acts > flow_thresh) & (acts >= prev) & (acts > nxt)      
+        for l in EXCLUDED_LANES: 
+            peak[:, l] = False
+            
+        cooldown, cd_ref, preds = np.zeros(L, int), np.zeros(L), []
         for i in range(start, end):
             cooldown = np.maximum(0, cooldown - 1)
-
-            cands = []
-            for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES):
-                pool = [l for l in lanes if l not in EXCLUDED_LANES]
-                lane_c = pool[int(np.argmax(acts[i, pool]))]
-                if is_peak(i, lane_c):
-                    cands.append((acts[i, lane_c], lane_c))
-            if not cands: continue
-            hit_lane = max(cands)[1]
-
-            out_frame = i + delay
-            if out_frame < self.eval_start - EVAL_MARGIN: continue
-
-            if cooldown[hit_lane] > 0:
-                pred_list.append({"frame": out_frame, "lane": hit_lane, "is_blocked": True})
-                continue
-            pred_list.append({"frame": out_frame, "lane": hit_lane, "is_blocked": False})
-
-            hit_is_left = lane_is_screen_left(hit_lane)
-            for l in range(num_lanes):
-                if l == hit_lane:                              cd = cd_same_lane
-                elif lane_is_screen_left(l) == hit_is_left:    cd = cd_same_hand
-                else:                                          cd = cd_other_hand
-                cooldown[l] = max(cooldown[l], cd)
-
-        pred_list.sort(key=lambda x: x["frame"])
-        return pred_list
+            hits = []
+            for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES): 
+                pk = [l for l in lanes if peak[i, l]]
+                if not pk: continue
+                # ③ 振幅（echo_ratio）によるブロックの免除判定
+                free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
+                if free: 
+                    hits.append((max(free, key=lambda x: acts[i, x]), False))
+                else:    
+                    hits.append((max(pk,   key=lambda x: acts[i, x]), True))
+                    
+            out = i + delay
+            if out < self.eval_start - EVAL_MARGIN: continue
+            
+            cd_before = cooldown.copy()
+            for l, blocked in hits:                                  
+                preds.append({"frame": out, "lane": l, "is_blocked": blocked,
+                              "act": float(acts[i, l]), "cd_left": int(cd_before[l])})
+                
+            for l_hit, blocked in hits:
+                if blocked: continue
+                hl = lane_is_screen_left(l_hit)
+                for l in range(L):
+                    if l == l_hit:
+                        cd = cd_same_lane
+                    elif lane_is_screen_left(l) == hl:
+                        cd = cd_same_hand
+                    else:
+                        cd = cd_other_hand
+                        
+                    if cd > cooldown[l]: 
+                        cd_ref[l] = acts[i, l_hit]
+                    cooldown[l] = max(cooldown[l], cd)
+                    
+        return sorted(preds, key=lambda p: p["frame"])
