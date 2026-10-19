@@ -12,15 +12,16 @@ from mediapipe.tasks.python import vision
 # 共通パラメータ設定 (ここで一元管理)
 # ==========================================
 BEST_PARAMS = {
-    "cd_same_lane": 12,
-    "cd_same_hand": 6,
-    "cd_other_hand": 7,
-    "delay": 2,
-    "echo_ratio": 0.571,
+    "cd_same_lane": 11,
+    "cd_same_hand": 3,
+    "cd_other_hand": 4,
+    "delay": 4,
+    "echo_ratio": 0.934,
+    "k_median": 0.105,
     "flow": {
-        "fb_winsize": 11, "fb_poly_n": 5, "fb_poly_sigma": 1.5, "flow_thresh": 712.4,
-        "lane_weights": [2.031, 1.013, 1.307, 1.227, 1.909, 1.992, 1.909, 1.227, 1.307, 1.013, 2.031],
-        "lane_alphas": [{'top': 30, 'bottom': 20}, {'top': 45, 'bottom': 20}, {'top': 25, 'bottom': 15}, {'top': 30, 'bottom': 10}, {'top': 25, 'bottom': 10}, {'top': 35, 'bottom': 10}, {'top': 25, 'bottom': 10}, {'top': 30, 'bottom': 10}, {'top': 25, 'bottom': 15}, {'top': 45, 'bottom': 20}, {'top': 30, 'bottom': 20}]
+        "fb_winsize": 7, "fb_poly_n": 7, "fb_poly_sigma": 1.8, "flow_thresh": 827.5,
+        "lane_weights": [2.673, 1.594, 1.838, 1.514, 1.932, 1.773, 1.932, 1.514, 1.838, 1.594, 2.673],
+        "lane_alphas_ratio": [{'top': 1.796, 'bottom': 1.093}, {'top': 1.127, 'bottom': 1.495}, {'top': 0.525, 'bottom': 0.536}, {'top': 1.234, 'bottom': 0.476}, {'top': 1.886, 'bottom': 0.48}, {'top': 1.026, 'bottom': 0.273}, {'top': 1.886, 'bottom': 0.48}, {'top': 1.234, 'bottom': 0.476}, {'top': 0.525, 'bottom': 0.536}, {'top': 1.127, 'bottom': 1.495}, {'top': 1.796, 'bottom': 1.093}]
     }
 }
 
