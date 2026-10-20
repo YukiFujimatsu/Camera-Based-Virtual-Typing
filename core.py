@@ -15,13 +15,13 @@ BEST_PARAMS = {
     "cd_same_lane": 11,
     "cd_same_hand": 3,
     "cd_other_hand": 4,
-    "hard_gap": 2, 
+    "hard_gap": 2,
     "echo_ratio": 0.934,
     "k_median": 0.105,
     "flow": {
-        "fb_winsize": 7, "fb_poly_n": 7, "fb_poly_sigma": 1.8, "flow_thresh": 827.5,
-        "lane_weights": [2.673, 1.594, 1.838, 1.514, 1.932, 1.773, 1.932, 1.514, 1.838, 1.594, 2.673],
-        "lane_alphas_ratio": [{'top': 1.796, 'bottom': 1.093}, {'top': 1.127, 'bottom': 1.495}, {'top': 0.525, 'bottom': 0.536}, {'top': 1.234, 'bottom': 0.476}, {'top': 1.886, 'bottom': 0.48}, {'top': 1.026, 'bottom': 0.273}, {'top': 1.886, 'bottom': 0.48}, {'top': 1.234, 'bottom': 0.476}, {'top': 0.525, 'bottom': 0.536}, {'top': 1.127, 'bottom': 1.495}, {'top': 1.796, 'bottom': 1.093}]
+        "fb_winsize": 7, "fb_poly_n": 7, "fb_poly_sigma": 1.8, "flow_thresh": 686.2,
+        "lane_weights": [1.537, 1.392, 1.314, 1.451, 2.318, 1.677, 2.318, 1.451, 1.314, 1.392, 1.537],
+        "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
     }
 }
 
