@@ -158,7 +158,12 @@ def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1, e
             free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
             if free: hits.append((max(free, key=lambda x: acts[i, x]), False, ""))
             else:    hits.append((max(pk, key=lambda x: acts[i, x]), True, "cooldown"))
-            
+
+        for l_c, _, _ in hits:
+            for l in (SCREEN_LEFT_LANES if l_c <= 5 else SCREEN_RIGHT_LANES):
+                if l != l_c and peak[i, l]:
+                    out.append(dict(i=i, lane=l, blocked=True, why="lane_loser", act=float(acts[i, l]), cd_left=int(cooldown[l])))
+
         cd_before = cooldown.copy()
         for l, blocked, why in hits:
             out.append(dict(i=i, lane=l, blocked=blocked, why=why, act=float(acts[i, l]), cd_left=int(cd_before[l])))
@@ -370,6 +375,8 @@ class OpticalFlowInferenceEngine:
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
         gt_frames = [g["frame"] for g in self.gt_list]
         delay = estimate_delay(valid_peaks, gt_frames)
+
+        self.last_acts, self.last_delay, self.last_flow_thresh = acts, delay, flow_thresh
         
         # 最終的な予測リストの構築
         preds = []
