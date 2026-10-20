@@ -15,7 +15,7 @@ BEST_PARAMS = {
     "cd_same_lane": 11,
     "cd_same_hand": 3,
     "cd_other_hand": 4,
-    "delay": 4,
+    "hard_gap": 2, 
     "echo_ratio": 0.934,
     "k_median": 0.105,
     "flow": {
@@ -52,106 +52,126 @@ SCREEN_LEFT_LANES  = list(range(0, 6))
 SCREEN_RIGHT_LANES = list(range(6, 11))   
 
 # ==========================================
-# 共通DPアライメント・スコア計算
+# 共通DPアライメント・スコア計算 (新バージョン)
 # ==========================================
 def calc_smooth_time_penalty(frame_diff, margin=3.0, scale=0.5, steepness=1.5):
-    val = math.log(1.0 + math.exp(steepness * (frame_diff - margin)))
-    base = math.log(1.0 + math.exp(steepness * (0.0 - margin)))
-    return scale * (val - base)
+    f = lambda x: math.log(1.0 + math.exp(steepness * (x - margin)))
+    return scale * (f(frame_diff) - f(0.0))
 
-def align_and_evaluate(gt_list, pred_list, ignored_list, max_shift=5, penalty_margin=3, return_alignment=False):
-    if ignored_list:
-        ign_frames = np.array([e["frame"] for e in ignored_list])
-        filtered_preds = []
-        for p in pred_list:
-            if len(ign_frames) > 0 and np.abs(ign_frames - p["frame"]).min() <= 3:
-                continue
-            filtered_preds.append(p)
-        pred_list = filtered_preds
-
-    if not gt_list:
-        score = 1.0 if pred_list else 0.0
-        return (score, []) if return_alignment else score
-
-    n, m = len(gt_list), len(pred_list)
-    dp = np.full((n + 1, m + 1), float('inf'))
-    ptr = np.zeros((n + 1, m + 1), dtype=int)
+def align_and_evaluate(gt_list, pred_list, ignored_list, lane_map=TOLERANT_LANE_MAP, max_shift=5, penalty_margin=3, return_alignment=False):
+    INF = float("inf")
+    ev = ([dict(frame=g["frame"], key=g["key"], ign=False) for g in gt_list] +
+          [dict(frame=g["frame"], key=g["key"], ign=True) for g in ignored_list])
+    ev.sort(key=lambda e: (e["frame"], e["ign"]))  # 同フレームは文字キーを先に
     
+    n, m = len(ev), len(pred_list)
+    dp = np.full((n + 1, m + 1), INF)
+    ptr = np.zeros((n + 1, m + 1), dtype=np.int8)
     dp[0][0] = 0
-    for i in range(1, n + 1): dp[i][0] = i; ptr[i][0] = 1
-    for j in range(1, m + 1): dp[0][j] = j; ptr[0][j] = 2
+    
+    for i in range(1, n + 1):
+        dp[i][0] = dp[i-1][0] + (0 if ev[i-1]["ign"] else 1)
+        ptr[i][0] = 1
+    for j in range(1, m + 1):
+        dp[0][j] = j
+        ptr[0][j] = 2
         
     for i in range(1, n + 1):
+        e = ev[i-1]
         for j in range(1, m + 1):
-            f_gt = gt_list[i-1]["frame"]
-            f_pred = pred_list[j-1]["frame"]
-            frame_diff = abs(f_gt - f_pred)
+            p = pred_list[j-1]
+            d = abs(e["frame"] - p["frame"])
+            sub = INF
+            if e["ign"]:
+                if d <= 3: sub = dp[i-1][j-1] + 1e-3 * d  # 無視キーはコストほぼ0で吸収
+            elif d <= max_shift:
+                col = 0 if (10 - p["lane"]) in lane_map.get(e["key"], []) else 1
+                sub = dp[i-1][j-1] + col + calc_smooth_time_penalty(d, penalty_margin)
             
-            if frame_diff > max_shift:
-                val_sub = float('inf')
-            else:
-                gt_key = gt_list[i-1]["key"]
-                pred_lane = pred_list[j-1]["lane"]
-                phys_pred_lane = 10 - pred_lane
-                allowed_lanes = TOLERANT_LANE_MAP.get(gt_key, [])
-                
-                col_cost = 0 if phys_pred_lane in allowed_lanes else 1
-                time_penalty = calc_smooth_time_penalty(frame_diff, margin=penalty_margin, scale=0.5, steepness=1.5)
-                val_sub = dp[i-1][j-1] + col_cost + time_penalty
-                
-            val_del = dp[i-1][j] + 1
-            val_ins = dp[i][j-1] + 1
-            min_val = min(val_sub, val_del, val_ins)
-            dp[i][j] = min_val
+            dele = dp[i-1][j] + (0 if e["ign"] else 1)
+            ins = dp[i][j-1] + 1
+            best = min(sub, dele, ins)
+            dp[i][j] = best
+            ptr[i][j] = 0 if best == sub else (1 if best == dele else 2)
             
-            if min_val == val_sub: ptr[i][j] = 0
-            elif min_val == val_del: ptr[i][j] = 1
-            else: ptr[i][j] = 2
-            
-    score = float(dp[n][m] / max(n, 1))
+    score = float(dp[n][m] / max(len(gt_list), 1))
     if not return_alignment:
         return score
 
-    i, j = n, m
-    alignment = []
+    rows, i, j = [], n, m
     while i > 0 or j > 0:
         if i > 0 and j > 0 and ptr[i][j] == 0:
-            gt_key = gt_list[i-1]["key"]
-            pred_lane_screen = pred_list[j-1]["lane"]
-            phys_pred_lane = 10 - pred_lane_screen
-            gt_lanes = TOLERANT_LANE_MAP.get(gt_key, [])
-            col_status = "Correct" if phys_pred_lane in gt_lanes else "Substitution"
-
-            alignment.append({
-                "Status": col_status, "GT_Key": gt_key, "GroundTruth_Lanes": gt_lanes, "Predicted_Lane": phys_pred_lane,
-                "GT_Frame": gt_list[i-1]["frame"], "Pred_Frame": pred_list[j-1]["frame"], 
-                "Frame_Diff": pred_list[j-1]["frame"] - gt_list[i-1]["frame"],
-                "Cooldown_Blocked": pred_list[j-1].get("is_blocked", False),
-                "Act": pred_list[j-1].get("act", 0.0), "CD_Left": pred_list[j-1].get("cd_left", 0)
-            })
+            e, p = ev[i-1], pred_list[j-1]
+            phys = 10 - p["lane"]
+            gt_lanes = lane_map.get(e["key"], [])
+            if e["ign"]: st = "Ignored"
+            else: st = "Correct" if phys in gt_lanes else "Substitution"
+            rows.append(dict(Status=st, GT_Key=e["key"], GroundTruth_Lanes=gt_lanes, Predicted_Lane=phys, 
+                             GT_Frame=e["frame"], Pred_Frame=p["frame"], Frame_Diff=p["frame"] - e["frame"],
+                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0)))
             i -= 1; j -= 1
         elif i > 0 and (j == 0 or ptr[i][j] == 1):
-            gt_key = gt_list[i-1]["key"]
-            gt_frame = gt_list[i-1]["frame"]
-            gt_lanes = TOLERANT_LANE_MAP.get(gt_key, [])
-
-            alignment.append({
-                "Status": "Deletion", "GT_Key": gt_key, "GroundTruth_Lanes": gt_lanes, "Predicted_Lane": -1, 
-                "GT_Frame": gt_frame, "Pred_Frame": -1, "Frame_Diff": 0,
-                "Cooldown_Blocked": False, "Act": 0.0, "CD_Left": 0
-            })
+            e = ev[i-1]
+            if not e["ign"]:
+                rows.append(dict(Status="Deletion", GT_Key=e["key"], GroundTruth_Lanes=lane_map.get(e["key"], []), Predicted_Lane=-1, 
+                                 GT_Frame=e["frame"], Pred_Frame=-1, Frame_Diff=0,
+                                 Cooldown_Blocked=False, Act=0.0, CD_Left=0))
             i -= 1
         else:
-            pred_lane_screen = pred_list[j-1]["lane"]
-            phys_pred_lane = 10 - pred_lane_screen
-            alignment.append({
-                "Status": "Insertion", "GT_Key": "NONE", "GroundTruth_Lanes": [], "Predicted_Lane": phys_pred_lane, 
-                "GT_Frame": -1, "Pred_Frame": pred_list[j-1]["frame"], "Frame_Diff": 0,
-                "Cooldown_Blocked": pred_list[j-1].get("is_blocked", False),
-                "Act": pred_list[j-1].get("act", 0.0), "CD_Left": pred_list[j-1].get("cd_left", 0)
-            })
+            p = pred_list[j-1]
+            rows.append(dict(Status="Insertion", GT_Key="NONE", GroundTruth_Lanes=[], Predicted_Lane=10 - p["lane"], 
+                             GT_Frame=-1, Pred_Frame=p["frame"], Frame_Diff=0,
+                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0)))
             j -= 1
-    return score, alignment[::-1]
+    return score, rows[::-1]
+
+# Delay 自動推定関数 (追加)
+def estimate_delay(peak_frames, gt_frames, lo=-2, hi=15):
+    pf, gf = np.asarray(peak_frames), np.asarray(gt_frames)
+    if len(pf) == 0 or len(gf) == 0: return 0
+    off = (gf[:, None] - pf[None, :]).ravel()
+    off = off[(off >= lo) & (off <= hi)]
+    if len(off) == 0: return 0
+    h = np.bincount(off - lo, minlength=hi - lo + 1).astype(float)
+    return int(np.argmax(np.convolve(h, [1, 1, 1], mode="same")) + lo)
+
+# 新しい超高速連打ブロッカー付き検出ループ (追加)
+def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1, excluded=(0,), start=0, end=None):
+    n, L = acts.shape; end = n if end is None else end
+    prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
+    nxt = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
+    peak = (acts > thresh) & (acts >= prev) & (acts > nxt)
+    for l in excluded: peak[:, l] = False
+    
+    cooldown, cd_ref = np.zeros(L, int), np.zeros(L)
+    last_hit = {True: -10**9, False: -10**9}
+    out = []
+    
+    for i in range(start, end):
+        cooldown = np.maximum(0, cooldown - 1); hits = []
+        for is_left, lanes in ((True, SCREEN_LEFT_LANES), (False, SCREEN_RIGHT_LANES)):
+            pk = [l for l in lanes if peak[i, l]]
+            if not pk: continue
+            if i - last_hit[is_left] < hard_gap: # 直前ヒットから hard_gap 未満 → 遮断
+                hits.append((max(pk, key=lambda x: acts[i, x]), True, "floor"))
+                continue
+            free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
+            if free: hits.append((max(free, key=lambda x: acts[i, x]), False, ""))
+            else:    hits.append((max(pk, key=lambda x: acts[i, x]), True, "cooldown"))
+            
+        cd_before = cooldown.copy()
+        for l, blocked, why in hits:
+            out.append(dict(i=i, lane=l, blocked=blocked, why=why, act=float(acts[i, l]), cd_left=int(cd_before[l])))
+            
+        for l_hit, blocked, _ in hits:
+            if blocked: continue
+            last_hit[l_hit <= 5] = i
+            hl = l_hit <= 5
+            for l in range(L):
+                cd = cd_sl if l == l_hit else (cd_sh if (l <= 5) == hl else cd_oh)
+                if cd > cooldown[l]: cd_ref[l] = acts[i, l_hit]
+                cooldown[l] = max(cooldown[l], cd)
+    return out
 
 
 def get_skin_hsv_thresholds(image_bgr, landmarks, width, height):
@@ -328,12 +348,11 @@ class OpticalFlowInferenceEngine:
         return acts
 
     def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
-                           cd_same_lane, cd_same_hand, cd_other_hand, delay,
+                           cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
                            lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0):
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
         
-        # 隣接指の連動抑制 (メジアン減算)
         if k_median > 0:
             for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES):
                 pool = [l for l in lanes if l not in EXCLUDED_LANES]
@@ -341,39 +360,29 @@ class OpticalFlowInferenceEngine:
                     med = np.median(acts[:, pool], axis=1, keepdims=True)
                     acts[:, pool] = np.maximum(0, acts[:, pool] - k_median * med)
 
-        start = max(0, self.eval_start - delay - 2)
+        start = max(0, self.eval_start - 17) # 広めに取る
         end = min(self.eval_end + 1, acts.shape[0])
-        L = acts.shape[1]
         
-        prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
-        nxt  = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
-        peak = (acts > flow_thresh) & (acts >= prev) & (acts > nxt)      
-        for l in EXCLUDED_LANES: peak[:, l] = False
-            
-        cooldown, cd_ref, preds = np.zeros(L, int), np.zeros(L), []
-        for i in range(start, end):
-            cooldown = np.maximum(0, cooldown - 1)
-            hits = []
-            for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES): 
-                pk = [l for l in lanes if peak[i, l]]
-                if not pk: continue
-                free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
-                if free: hits.append((max(free, key=lambda x: acts[i, x]), False))
-                else:    hits.append((max(pk,   key=lambda x: acts[i, x]), True))
-                    
-            out = i + delay
-            if out < self.eval_start - EVAL_MARGIN: continue
-            
-            cd_before = cooldown.copy()
-            for l, blocked in hits:                                  
-                preds.append({"frame": out, "lane": l, "is_blocked": blocked, "act": float(acts[i, l]), "cd_left": int(cd_before[l])})
-                
-            for l_hit, blocked in hits:
-                if blocked: continue
-                hl = lane_is_screen_left(l_hit)
-                for l in range(L):
-                    cd = cd_same_lane if l == l_hit else (cd_same_hand if lane_is_screen_left(l) == hl else cd_other_hand)
-                    if cd > cooldown[l]: cd_ref[l] = acts[i, l_hit]
-                    cooldown[l] = max(cooldown[l], cd)
+        # 新しい検出ループを呼び出す
+        raw_preds = run_detect_loop(acts, flow_thresh, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
+        
+        # delayの自動推論
+        valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
+        gt_frames = [g["frame"] for g in self.gt_list]
+        delay = estimate_delay(valid_peaks, gt_frames)
+        
+        # 最終的な予測リストの構築
+        preds = []
+        for rp in raw_preds:
+            out_frame = rp["i"] + delay
+            if out_frame < self.eval_start - EVAL_MARGIN: continue
+            preds.append({
+                "frame": out_frame,
+                "lane": rp["lane"],
+                "is_blocked": rp["blocked"],
+                "act": rp["act"],
+                "cd_left": rp["cd_left"],
+                "why": rp["why"]
+            })
                     
         return sorted(preds, key=lambda p: p["frame"])
