@@ -180,7 +180,7 @@ def lane_mult_sweep(eng, core, p, lane=10, mults=(1.0, 0.9, 0.8, 0.7, 0.6, 0.5),
 
 def run_experiment(eng, core, p, lane=10, tops=(0.2, 0.4, 0.6, 0.84, 1.2, 1.6, 2.0, 2.4, 3.0),
                    bots=(0.1, 0.26, 0.4, 0.6, 0.84, 1.2, 1.5), fp_ref=2, budgets=(1, 2, 4), topn=3,
-                   pad_ratio=1.0, frame_source=None, verbose=True):
+                   pad_ratio=1.0, frame_source=None, verbose=True, cache_path=None):
     f = p["flow"]
     kw = sim_kwargs(p)
     eng.simulate_detection(**kw)
@@ -196,9 +196,17 @@ def run_experiment(eng, core, p, lane=10, tops=(0.2, 0.4, 0.6, 0.84, 1.2, 1.6, 2
     # 1) 全行の行プロファイル
     x0, x1 = eng.lane_boundaries[lane], eng.lane_boundaries[lane + 1]
     f_lo, f_hi = max(0, eng.eval_start - 22), min(N - 1, eng.eval_end + 3)
-    src = frame_source(f_lo, f_hi + 1) if frame_source else read_frames(eng.video_path, f_lo, f_hi + 1)
-    S1, C1 = build_lane_rowprofile(src, N, x0, x1, eng.lower_skin, eng.upper_skin, f["fb_winsize"], f["fb_poly_n"],
-                                   f["fb_poly_sigma"], max(1.0, 0.05 * eng.key_pitch), int(pad_ratio * eng.key_pitch))
+    import os
+    key = np.array([N, lane, x0, x1, f_lo, f_hi, f["fb_winsize"], f["fb_poly_n"], int(round(f["fb_poly_sigma"] * 1000)), int(pad_ratio * eng.key_pitch)])
+    if cache_path and os.path.exists(cache_path) and np.array_equal(np.load(cache_path)["key"], key):
+        z = np.load(cache_path)
+        S1, C1 = z["S1"], z["C1"]                                   # 動画の再読込(数分)を省く。 パラメータが変わっていればキャッシュは使わない
+        if verbose: print(f"[キャッシュ] {cache_path} から行プロファイルを読み込み")
+    else:
+        src = frame_source(f_lo, f_hi + 1) if frame_source else read_frames(eng.video_path, f_lo, f_hi + 1)
+        S1, C1 = build_lane_rowprofile(src, N, x0, x1, eng.lower_skin, eng.upper_skin, f["fb_winsize"], f["fb_poly_n"],
+                                       f["fb_poly_sigma"], max(1.0, 0.05 * eng.key_pitch), int(pad_ratio * eng.key_pitch))
+        if cache_path: np.savez_compressed(cache_path, S1=S1, C1=C1, key=key)
 
     # 2) 再現性チェック: 現 ROI を全行プロファイルで測り直した act が、エンジンの act と合うか
     y0c, y1c = eng_effective_roi(eng, f["lane_alphas_ratio"][lane])
@@ -258,7 +266,40 @@ def run_experiment(eng, core, p, lane=10, tops=(0.2, 0.4, 0.6, 0.84, 1.2, 1.6, 2
         print(e2e.to_string(index=False))
         print(f"\n=== 現ROIのまま レーン{lane}の閾値だけを mult 倍 (実パイプライン) ===")
         print(mult.to_string(index=False))
-    return dict(sweep=tab, best=best, e2e=e2e, mult=mult, repro=repro, delay=delay)
+    return dict(sweep=tab, best=best, e2e=e2e, mult=mult, repro=repro, delay=delay, S1=S1, C1=C1)
+
+
+def repro_table(eng, core, p, S1, C1, lane=10, rois=((0.84, 0.26), (0.6, 0.4), (0.4, 0.4), (0.3, 0.5), (0.2, 0.6))):
+    """『全行プロファイルで測った act』と『エンジン(クロップ経由)の act』のずれを、ROI ごとに出す。
+    ずれが ROI のクロップ端からの距離(margin_*_px)と共に小さくなる → クロップ境界(Farneback の端の影響)が原因。
+    端から離れても大きいまま → 帯の切り出し(pad)や前処理の差が原因 (この場合 roi_sweep の絶対値は目安)。"""
+    import copy
+    f = p["flow"]
+    kw = sim_kwargs(p)
+    eng.simulate_detection(**kw)
+    thr0 = eng.last_flow_thresh
+    S, C = eng.get_or_build_profiles(f["fb_winsize"], f["fb_poly_n"], f["fb_poly_sigma"])
+    N = S.shape[0]
+    w = np.array(f["lane_weights"], float)
+    w = (w / w.mean())[lane]
+    rng_ = np.zeros(N, bool)
+    rng_[max(0, eng.eval_start - 17): min(eng.eval_end + 1, N)] = True
+    rows = []
+    for T, B in rois:
+        al = copy.deepcopy(f["lane_alphas_ratio"])
+        al[lane] = dict(top=T, bottom=B)
+        base = eng._compute_lane_acts_fast(S, C, f["lane_weights"], al)[:, lane]
+        y0, y1 = eng_effective_roi(eng, al[lane])
+        col = act_from_rowprofile(S1, C1, y0, y1, w)
+        sel = rng_ & ((base > 0.3 * thr0) | (col > 0.3 * thr0))
+        if sel.sum() < 3:
+            rows.append(dict(top=T, bottom=B, margin_top_px=int(y0 - eng.base_y_min), margin_bot_px=int(eng.base_y_max - y1), rel_err_median=np.nan, corr=np.nan, n=int(sel.sum())))
+            continue
+        a, b = base[sel], col[sel]
+        rows.append(dict(top=T, bottom=B, margin_top_px=int(y0 - eng.base_y_min), margin_bot_px=int(eng.base_y_max - y1),
+                         rel_err_median=round(float(np.median(np.abs(a - b) / np.maximum(np.maximum(a, b), 1e-9))), 3),
+                         corr=(round(float(np.corrcoef(a, b)[0, 1]), 3) if a.std() > 0 and b.std() > 0 else np.nan), n=int(sel.sum())))
+    return pd.DataFrame(rows)
 
 
 """
@@ -267,4 +308,6 @@ def run_experiment(eng, core, p, lane=10, tops=(0.2, 0.4, 0.6, 0.84, 1.2, 1.6, 2
     E = ev.FlowEvaluator("999")
     res = R.run_experiment(E.opt, core, E.p, lane=10)          # 'a' = 画面レーン10
     res["sweep"].to_csv("log_roi_sweep.csv"); res["e2e"].to_csv("log_roi_e2e.csv"); res["mult"].to_csv("log_lane_mult.csv")
+    # 再現性 43.6% の原因切り分け (cache_path を渡せば動画の再読込は不要):
+    print(R.repro_table(E.opt, core, E.p, res["S1"], res["C1"], lane=10).to_string(index=False))
 """

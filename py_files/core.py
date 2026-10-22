@@ -25,6 +25,19 @@ BEST_PARAMS = {
     }
 }
 
+# ==========================================
+# クロップ(読み込む行)の設計値: 画像はアンカー y ± MAX_ALPHA px だけ読み込む。
+# ROI(top/bottom × key_pitch)がこの端に触れると、Farneback の境界の影響で信号が歪む可能性がある
+# → ROI の上限は roi_cap_ratio() で『端から ROI_MARGIN_PX 離す』。 evaluate / optimize は必ず MAX_ALPHA を共有すること。
+# ==========================================
+MAX_ALPHA = 80
+ROI_MARGIN_PX = 30
+
+def roi_cap_ratio(max_alpha, key_pitch, margin_px=None):
+    """ROI の top / bottom (key_pitch 倍) の上限。 クロップ端から margin_px 離す。"""
+    m = ROI_MARGIN_PX if margin_px is None else margin_px
+    return max(0.0, (max_alpha - m) / key_pitch)
+
 ALIAS = {
     "semicolon": ";", "slash": "/", "comma": ",", "period": ".",
     "shiftleft": "shift", "shiftright": "shift"

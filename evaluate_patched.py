@@ -82,7 +82,7 @@ class FlowEvaluator:
         if not os.path.exists(video_path): video_path = f"./データ/{target_num}/video.mp4"
         csv_path = f"./データ/{target_num}/dataset_{target_num}.csv"
         
-        self.opt = core.OpticalFlowInferenceEngine(video_path, csv_path)
+        self.opt = core.OpticalFlowInferenceEngine(video_path, csv_path, max_alpha=core.MAX_ALPHA)
         self.gt_list, self.ignored_list = self.opt.gt_list, self.opt.ignored_list
 
     def evaluate(self):
