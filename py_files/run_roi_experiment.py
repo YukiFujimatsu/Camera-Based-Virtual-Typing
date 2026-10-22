@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[ ]:
+# In[1]:
 
 
 # evaluate_patched.py と同じフォルダで実行 (core.py は core_patched.py、diagnostics.py は v2、autopsy.py / roi_sweep.py を配置)
