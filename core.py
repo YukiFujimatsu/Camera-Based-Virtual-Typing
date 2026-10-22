@@ -370,6 +370,11 @@ class OpticalFlowInferenceEngine:
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
         gt_frames = [g["frame"] for g in self.gt_list]
         delay = estimate_delay(valid_peaks, gt_frames)
+
+        self.last_acts = acts.copy()
+        self.last_delay = delay
+        self.last_flow_thresh = flow_thresh
+        self.last_raw_preds = raw_preds
         
         # 最終的な予測リストの構築
         preds = []
