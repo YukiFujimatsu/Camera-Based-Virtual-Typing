@@ -25,19 +25,6 @@ BEST_PARAMS = {
     }
 }
 
-# ==========================================
-# クロップ(読み込む行)の設計値: 画像はアンカー y ± MAX_ALPHA px だけ読み込む。
-# ROI(top/bottom × key_pitch)がこの端に触れると、Farneback の境界の影響で信号が歪む可能性がある
-# → ROI の上限は roi_cap_ratio() で『端から ROI_MARGIN_PX 離す』。 evaluate / optimize は必ず MAX_ALPHA を共有すること。
-# ==========================================
-MAX_ALPHA = 80
-ROI_MARGIN_PX = 30
-
-def roi_cap_ratio(max_alpha, key_pitch, margin_px=None):
-    """ROI の top / bottom (key_pitch 倍) の上限。 クロップ端から margin_px 離す。"""
-    m = ROI_MARGIN_PX if margin_px is None else margin_px
-    return max(0.0, (max_alpha - m) / key_pitch)
-
 ALIAS = {
     "semicolon": ";", "slash": "/", "comma": ",", "period": ".",
     "shiftleft": "shift", "shiftright": "shift"
@@ -171,12 +158,7 @@ def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1, e
             free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
             if free: hits.append((max(free, key=lambda x: acts[i, x]), False, ""))
             else:    hits.append((max(pk, key=lambda x: acts[i, x]), True, "cooldown"))
-
-        for l_c, _, _ in hits:
-            for l in (SCREEN_LEFT_LANES if l_c <= 5 else SCREEN_RIGHT_LANES):
-                if l != l_c and peak[i, l]:
-                    out.append(dict(i=i, lane=l, blocked=True, why="lane_loser", act=float(acts[i, l]), cd_left=int(cooldown[l])))
-
+            
         cd_before = cooldown.copy()
         for l, blocked, why in hits:
             out.append(dict(i=i, lane=l, blocked=blocked, why=why, act=float(acts[i, l]), cd_left=int(cd_before[l])))
@@ -367,13 +349,9 @@ class OpticalFlowInferenceEngine:
 
     def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
-                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
-                           lane_thresh_mult=None, acts_override=None):
-        # lane_thresh_mult : 長さ11 (画面レーン順) の閾値倍率。 None なら全レーン 1.0 (従来と同一)
-        # acts_override    : k_median 適用前の acts (N x 11) を直接与える。 ROI 実験用 (roi_sweep.py)。 None なら従来どおり計算
+                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0):
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
-        if acts_override is not None: acts = np.array(acts_override, np.float32)
         
         if k_median > 0:
             for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES):
@@ -386,15 +364,12 @@ class OpticalFlowInferenceEngine:
         end = min(self.eval_end + 1, acts.shape[0])
         
         # 新しい検出ループを呼び出す
-        thr_vec = flow_thresh if lane_thresh_mult is None else flow_thresh * np.asarray(lane_thresh_mult, float)
-        raw_preds = run_detect_loop(acts, thr_vec, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
+        raw_preds = run_detect_loop(acts, flow_thresh, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
         
         # delayの自動推論
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
         gt_frames = [g["frame"] for g in self.gt_list]
         delay = estimate_delay(valid_peaks, gt_frames)
-
-        self.last_acts, self.last_delay, self.last_flow_thresh = acts, delay, flow_thresh
         
         # 最終的な予測リストの構築
         preds = []
