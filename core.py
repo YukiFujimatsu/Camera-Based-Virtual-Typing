@@ -354,9 +354,13 @@ class OpticalFlowInferenceEngine:
 
     def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
-                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0):
+                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
+                           lane_thresh_mult=None, acts_override=None):
+        # lane_thresh_mult : 長さ11 (画面レーン順) の閾値倍率。 None なら全レーン 1.0 (従来と同一)
+        # acts_override    : k_median 適用前の acts (N x 11) を直接与える。 ROI 実験用 (roi_sweep.py)。 None なら従来どおり計算
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
+        if acts_override is not None: acts = np.array(acts_override, np.float32)
         
         if k_median > 0:
             for lanes in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES):
@@ -369,7 +373,8 @@ class OpticalFlowInferenceEngine:
         end = min(self.eval_end + 1, acts.shape[0])
         
         # 新しい検出ループを呼び出す
-        raw_preds = run_detect_loop(acts, flow_thresh, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
+        thr_vec = flow_thresh if lane_thresh_mult is None else flow_thresh * np.asarray(lane_thresh_mult, float)
+        raw_preds = run_detect_loop(acts, thr_vec, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
         
         # delayの自動推論
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
