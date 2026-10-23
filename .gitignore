@@ -129,3 +129,5 @@ app.*.symbols
 *.png
 *.pth
 *.jpg
+
+*.npz
