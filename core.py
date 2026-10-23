@@ -140,7 +140,8 @@ def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1, e
     n, L = acts.shape; end = n if end is None else end
     prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
     nxt = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
-    peak = (acts > thresh) & (acts >= prev) & (acts > nxt)
+    thresh = np.broadcast_to(np.asarray(thresh, dtype=float), (L,))  # ★追加
+    peak = (acts > thresh[None, :]) & (acts >= prev) & (acts > nxt)
     for l in excluded: peak[:, l] = False
     
     cooldown, cd_ref = np.zeros(L, int), np.zeros(L)
