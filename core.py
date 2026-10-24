@@ -136,13 +136,23 @@ def estimate_delay(peak_frames, gt_frames, lo=-2, hi=15):
     return int(np.argmax(np.convolve(h, [1, 1, 1], mode="same")) + lo)
 
 # 新しい超高速連打ブロッカー付き検出ループ (追加)
-def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1, excluded=(0,), start=0, end=None):
+def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1,
+                    excluded=(0,), start=0, end=None, thr_lo=None, iso_ratio=None):
     n, L = acts.shape; end = n if end is None else end
     prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
     nxt = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
     thresh = np.broadcast_to(np.asarray(thresh, dtype=float), (L,))  # ★追加
     peak = (acts > thresh[None, :]) & (acts >= prev) & (acts > nxt)
     for l in excluded: peak[:, l] = False
+
+    if thr_lo is not None and iso_ratio is not None:
+        thr_lo = np.broadcast_to(np.asarray(thr_lo, dtype=float), (L,))
+        m3 = np.maximum(np.maximum(prev, acts), nxt)
+        other = np.zeros_like(acts)
+        for grp in (SCREEN_LEFT_LANES, SCREEN_RIGHT_LANES):
+            for l in grp:
+                other[:, l] = m3[:, [j for j in grp if j != l]].max(axis=1)
+        peak |= (acts > thr_lo[None, :]) & (acts >= prev) & (acts > nxt) & (acts >= iso_ratio * other)
     
     cooldown, cd_ref = np.zeros(L, int), np.zeros(L)
     last_hit = {True: -10**9, False: -10**9}
