@@ -15,7 +15,7 @@ BEST_PARAMS = {
     "cd_same_lane": 11,
     "cd_same_hand": 3,
     "cd_other_hand": 4,
-    "hard_gap": 2,
+    "hard_gap": 3,
     "echo_ratio": 0.934,
     "k_median": 0.105,
     "flow": {
