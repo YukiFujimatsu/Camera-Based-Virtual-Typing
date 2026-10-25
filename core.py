@@ -5,6 +5,7 @@ import os
 import gc
 import math
 import mediapipe as mp
+from typing import List, Optional, Tuple, TypedDict
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -48,8 +49,60 @@ TOLERANT_LANE_MAP = {
 
 EXCLUDED_LANES = {0}      
 EVAL_MARGIN = 5           
-SCREEN_LEFT_LANES  = list(range(0, 6))    
-SCREEN_RIGHT_LANES = list(range(6, 11))   
+SCREEN_LEFT_LANES  = list(range(0, 6))
+SCREEN_RIGHT_LANES = list(range(6, 11))
+
+# ==========================================
+# 後段(テキスト補正)向けイベント仕様
+#   lane = 画面レーン(内部表現, 従来どおり) / col = 物理キー列 = 10 - lane (後段はこちらだけ見ればよい)
+# ==========================================
+def to_col(lane):
+    """画面レーン <-> 物理キー列の変換 (自己逆変換: to_col(to_col(x)) == x)"""
+    return 10 - lane
+
+class KeyEvent(TypedDict, total=False):
+    # ---- 識別 ----
+    eid: int                # 連番ID。採用/遮断/Tier-2 を問わず一意 (評価ログとの突合キー)
+    i: int                  # ピークを検出した生フレーム (acts の添字)
+    frame: int              # 推定打鍵フレーム = i + delay (後段が時間軸として使う値)
+    hand: str               # 物理的な手 "R"/"L" (画面左レーン=右手)
+    tier: int               # 1=閾値以上のピーク(採用・遮断とも) / 2=閾値未満の弱ピーク(オンデマンド)
+    status: str             # "ok"=採用 / "floor"=hard_gap遮断 / "cooldown"=クールダウン遮断 / "weak"=Tier-2
+    # ---- 列候補 (識別の不確実さ → Viterbi/LM の emission) ----
+    cands: List[Tuple[int, float]]  # [(col, score), ...] 長さ1..top_k。cands[0] は検出ロジックが選んだ Top-1。
+                                    # cands[1:] は同手の残りレーンをスコア降順 (score が Top-1 を上回ることもある)
+    lane_conf: float        # 列の確信度 = score1 / (score1 + score2)。第2候補なしなら 1.0。0.5前後=僅差
+    # ---- 存在の確信 (Ins 補正用) ----
+    strength: float         # act / thresh : 閾値の何倍か (Tier-2 では < 1.0)。※ Ins 判別力は弱いので単独で使わない
+    cd_left: int            # Top-1 レーンのクールダウン残りフレーム (>0 なら echo 経由で採用/遮断された)
+    echo: Optional[float]   # act / (クールダウン発動時の基準act)。cd_left>0 のときのみ。echo_ratio ぎりぎりほど怪しい
+    # ---- 文脈 (経過フレーム。後段が自力で計算も可だが、ログ分析・Tier-2 で便利) ----
+    dt_hand: Optional[int]  # 同手の直前「採用」イベントからの経過フレーム (なければ None)
+    dt_lane: Optional[int]  # Top-1 と同レーンの直前「採用」イベントからの経過フレーム
+    n_pk: int               # 同手・同フレームで同時にピークだったレーン数 (>=2 は競合/和音/漏れ込みの疑い)
+    # ---- 旧互換 (既存コードがそのまま読める) ----
+    lane: int               # Top-1 の画面レーン (= 10 - cands[0][0])
+    act: float              # Top-1 の acts[i, lane]
+    is_blocked: bool        # status != "ok"
+    why: str                # "" / "floor" / "cooldown"
+
+def _win_max(a, w):
+    """各行を前後 w フレームの最大値に置換 (w=0 はコピー)。w=1 は既存のピーク判定と同じ先読み1フレームで済む。"""
+    out = a.copy()
+    for s in range(1, w + 1):
+        out[s:] = np.maximum(out[s:], a[:-s])
+        out[:-s] = np.maximum(out[:-s], a[s:])
+    return out
+
+def _top_cands(score_row, l1, lanes, excluded, top_k):
+    """Top-1 は検出ロジックが確定した l1。残りは同手の(除外レーン以外の)レーンをスコア降順で top_k-1 件。"""
+    rest = sorted((l for l in lanes if l != l1 and l not in excluded), key=lambda l: -score_row[l])
+    return [(l1, float(score_row[l1]))] + [(l, float(score_row[l])) for l in rest[:max(0, top_k - 1)]]
+
+def _lane_conf(cands):
+    if len(cands) < 2: return 1.0
+    a1, a2 = cands[0][1], cands[1][1]
+    return float(a1 / (a1 + a2)) if (a1 + a2) > 0 else 1.0
 
 # ==========================================
 # 共通DPアライメント・スコア計算 (新バージョン)
@@ -108,20 +161,22 @@ def align_and_evaluate(gt_list, pred_list, ignored_list, lane_map=TOLERANT_LANE_
             else: st = "Correct" if phys in gt_lanes else "Substitution"
             rows.append(dict(Status=st, GT_Key=e["key"], GroundTruth_Lanes=gt_lanes, Predicted_Lane=phys, 
                              GT_Frame=e["frame"], Pred_Frame=p["frame"], Frame_Diff=p["frame"] - e["frame"],
-                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0)))
+                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0),
+                             Pred_ID=p.get("eid", -1)))
             i -= 1; j -= 1
         elif i > 0 and (j == 0 or ptr[i][j] == 1):
             e = ev[i-1]
             if not e["ign"]:
                 rows.append(dict(Status="Deletion", GT_Key=e["key"], GroundTruth_Lanes=lane_map.get(e["key"], []), Predicted_Lane=-1, 
                                  GT_Frame=e["frame"], Pred_Frame=-1, Frame_Diff=0,
-                                 Cooldown_Blocked=False, Act=0.0, CD_Left=0))
+                                 Cooldown_Blocked=False, Act=0.0, CD_Left=0, Pred_ID=-1))
             i -= 1
         else:
             p = pred_list[j-1]
             rows.append(dict(Status="Insertion", GT_Key="NONE", GroundTruth_Lanes=[], Predicted_Lane=10 - p["lane"], 
                              GT_Frame=-1, Pred_Frame=p["frame"], Frame_Diff=0,
-                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0)))
+                             Cooldown_Blocked=p.get("is_blocked", False), Act=p.get("act", 0.0), CD_Left=p.get("cd_left", 0),
+                             Pred_ID=p.get("eid", -1)))
             j -= 1
     return score, rows[::-1]
 
@@ -137,7 +192,14 @@ def estimate_delay(peak_frames, gt_frames, lo=-2, hi=15):
 
 # 新しい超高速連打ブロッカー付き検出ループ (追加)
 def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1,
-                    excluded=(0,), start=0, end=None, thr_lo=None, iso_ratio=None):
+                    excluded=(0,), start=0, end=None, thr_lo=None, iso_ratio=None,
+                    top_k=2, cand_win=1):
+    """ピーク検出 + クールダウン/hard_gap。採用可否の判定は従来と完全に同一。
+    追加: 各イベントに Top-K 候補(画面レーン)・確信度・経過フレームを付与する。
+      top_k    : 保持する列候補数 (1 なら Top-1 のみ。同手の全レーンなら 5 を指定)
+      cand_win : 候補ランキング用スコアを「前後 cand_win フレームの最大値」にする (0 なら同フレームの act)
+                 1 は peak 判定が既に使っている先読み(i+1)の範囲内 → 追加遅延なし
+    """
     n, L = acts.shape; end = n if end is None else end
     prev = np.vstack([np.zeros((1, L), acts.dtype), acts[:-1]])
     nxt = np.vstack([acts[1:], np.zeros((1, L), acts.dtype)])
@@ -154,34 +216,85 @@ def run_detect_loop(acts, thresh, cd_sl, cd_sh, cd_oh, echo_ratio, hard_gap=1,
                 other[:, l] = m3[:, [j for j in grp if j != l]].max(axis=1)
         peak |= (acts > thr_lo[None, :]) & (acts >= prev) & (acts > nxt) & (acts >= iso_ratio * other)
     
+    cs = _win_max(acts, cand_win)            # 候補ランキング用スコア (ピークなら cs[i,l1] == acts[i,l1])
+    NONE = -10**9
     cooldown, cd_ref = np.zeros(L, int), np.zeros(L)
-    last_hit = {True: -10**9, False: -10**9}
+    last_hit = {True: NONE, False: NONE}
+    last_lane = np.full(L, NONE)             # レーンごとの直前「採用」フレーム
     out = []
-    
+
     for i in range(start, end):
         cooldown = np.maximum(0, cooldown - 1); hits = []
         for is_left, lanes in ((True, SCREEN_LEFT_LANES), (False, SCREEN_RIGHT_LANES)):
             pk = [l for l in lanes if peak[i, l]]
             if not pk: continue
             if i - last_hit[is_left] < hard_gap: # 直前ヒットから hard_gap 未満 → 遮断
-                hits.append((max(pk, key=lambda x: acts[i, x]), True, "floor"))
+                hits.append((max(pk, key=lambda x: acts[i, x]), True, "floor", lanes, len(pk)))
                 continue
             free = [l for l in pk if cooldown[l] == 0 or acts[i, l] >= echo_ratio * cd_ref[l]]
-            if free: hits.append((max(free, key=lambda x: acts[i, x]), False, ""))
-            else:    hits.append((max(pk, key=lambda x: acts[i, x]), True, "cooldown"))
-            
+            if free: hits.append((max(free, key=lambda x: acts[i, x]), False, "", lanes, len(pk)))
+            else:    hits.append((max(pk, key=lambda x: acts[i, x]), True, "cooldown", lanes, len(pk)))
+
         cd_before = cooldown.copy()
-        for l, blocked, why in hits:
-            out.append(dict(i=i, lane=l, blocked=blocked, why=why, act=float(acts[i, l]), cd_left=int(cd_before[l])))
-            
-        for l_hit, blocked, _ in hits:
+        for l, blocked, why, lanes, n_pk in hits:
+            cands = _top_cands(cs[i], l, lanes, excluded, top_k)       # 画面レーンのまま保持 (列変換は公開境界で)
+            is_left = l <= 5
+            out.append(dict(
+                i=i, lane=l, blocked=blocked, why=why, act=float(acts[i, l]), cd_left=int(cd_before[l]),
+                cands=cands, lane_conf=_lane_conf(cands), n_pk=n_pk,
+                strength=float(acts[i, l] / thresh[l]) if thresh[l] > 0 else float("inf"),
+                echo=float(acts[i, l] / cd_ref[l]) if (cd_before[l] > 0 and cd_ref[l] > 0) else None,
+                dt_hand=None if last_hit[is_left] == NONE else int(i - last_hit[is_left]),
+                dt_lane=None if last_lane[l] == NONE else int(i - last_lane[l]),
+            ))
+
+        for l_hit, blocked, *_ in hits:
             if blocked: continue
             last_hit[l_hit <= 5] = i
+            last_lane[l_hit] = i
             hl = l_hit <= 5
             for l in range(L):
                 cd = cd_sl if l == l_hit else (cd_sh if (l <= 5) == hl else cd_oh)
                 if cd > cooldown[l]: cd_ref[l] = acts[i, l_hit]
                 cooldown[l] = max(cooldown[l], cd)
+    return out
+
+
+def find_weak_peaks(acts, thresh, lo, hi, frac=0.4, hand=None, cols=None, excluded=(0,),
+                    accepted=(), min_gap=0, top_k=2, cand_win=1):
+    """Tier-2: 区間 [lo, hi] (acts の添字, 両端含む) から「frac*thresh <= act < thresh」の局所ピークを返す。
+    常時出力ではなく、後段が『文字欠落(Del)』を疑った窓だけに対するオンデマンド問い合わせ用。
+    状態を持たない純関数: 実時間版では直近 ~2秒分の acts リングバッファ (60x11 float) を渡せばよい。
+      hand     : "R"(画面左レーン) / "L"(画面右レーン) / None(両手)
+      cols     : 物理キー列で絞る (例: [3, 4])。None なら全列
+      accepted : 採用済み Tier-1 イベントの [(i, lane), ...]。同手で min_gap フレーム未満の弱ピークは
+                 hard_gap と同じ理由(余韻/二重山)で除外する
+    返り値: KeyEvent 互換の dict のリスト (tier=2, status="weak", frame は呼び出し側で i+delay を付与)
+    """
+    n, L = acts.shape
+    lo, hi = max(1, int(lo)), min(n - 2, int(hi))          # peak 判定に i-1, i+1 が必要
+    if hi < lo: return []
+    thr = np.broadcast_to(np.asarray(thresh, dtype=float), (L,))
+    cur, prv, nxt = acts[lo:hi + 1], acts[lo - 1:hi], acts[lo + 1:hi + 2]
+    peak = (cur >= frac * thr[None, :]) & (cur < thr[None, :]) & (cur >= prv) & (cur > nxt)
+    for l in excluded: peak[:, l] = False
+    if cols is not None:
+        keep = np.zeros(L, bool); keep[[to_col(c) for c in cols]] = True
+        peak &= keep[None, :]
+    cs = _win_max(acts, cand_win)
+    groups = [(True, "R", SCREEN_LEFT_LANES), (False, "L", SCREEN_RIGHT_LANES)]
+    out = []
+    for k in range(hi - lo + 1):
+        i = lo + k
+        for is_left, h, lanes in groups:
+            if hand is not None and hand != h: continue
+            pk = [l for l in lanes if peak[k, l]]
+            if not pk: continue
+            if any(abs(i - ai) < min_gap and (al <= 5) == is_left for ai, al in accepted): continue
+            l1 = max(pk, key=lambda x: cur[k, x])
+            cands = _top_cands(cs[i], l1, lanes, excluded, top_k)
+            out.append(dict(i=i, lane=l1, hand=h, tier=2, status="weak", act=float(cur[k, l1]),
+                            strength=float(cur[k, l1] / thr[l1]), cands=cands, lane_conf=_lane_conf(cands), n_pk=len(pk)))
     return out
 
 
@@ -360,7 +473,11 @@ class OpticalFlowInferenceEngine:
 
     def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
-                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0):
+                           lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
+                           top_k=2, cand_win=1):
+        """返り値: KeyEvent (dict) のリスト。採用(status="ok")も遮断(floor/cooldown)も含み frame 昇順。
+        従来の `lane`/`is_blocked`/`act`/`cd_left`/`why` はそのまま読める。最適化(optuna)から呼ぶ場合は
+        top_k=1 を渡すと追加コストはほぼゼロ。"""
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
         
@@ -375,7 +492,8 @@ class OpticalFlowInferenceEngine:
         end = min(self.eval_end + 1, acts.shape[0])
         
         # 新しい検出ループを呼び出す
-        raw_preds = run_detect_loop(acts, flow_thresh, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap, excluded=EXCLUDED_LANES, start=start, end=end)
+        raw_preds = run_detect_loop(acts, flow_thresh, cd_same_lane, cd_same_hand, cd_other_hand, echo_ratio, hard_gap,
+                                    excluded=EXCLUDED_LANES, start=start, end=end, top_k=top_k, cand_win=cand_win)
         
         # delayの自動推論
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
@@ -386,19 +504,37 @@ class OpticalFlowInferenceEngine:
         self.last_delay = delay
         self.last_flow_thresh = flow_thresh
         self.last_raw_preds = raw_preds
-        
-        # 最終的な予測リストの構築
+        self.last_hard_gap, self.last_cand_win = hard_gap, cand_win   # Tier-2 問い合わせ用に保持
+
+        # 最終的な予測リストの構築 (KeyEvent)
         preds = []
         for rp in raw_preds:
             out_frame = rp["i"] + delay
             if out_frame < self.eval_start - EVAL_MARGIN: continue
             preds.append({
-                "frame": out_frame,
-                "lane": rp["lane"],
-                "is_blocked": rp["blocked"],
-                "act": rp["act"],
-                "cd_left": rp["cd_left"],
-                "why": rp["why"]
+                "eid": len(preds), "i": rp["i"], "frame": out_frame, "tier": 1,
+                "hand": "R" if rp["lane"] <= 5 else "L",           # 画面左レーン = 物理右手
+                "status": rp["why"] or "ok",
+                "cands": [(to_col(l), s) for l, s in rp["cands"]],  # 画面レーン → 物理列
+                "lane_conf": rp["lane_conf"], "strength": rp["strength"], "echo": rp["echo"],
+                "dt_hand": rp["dt_hand"], "dt_lane": rp["dt_lane"], "n_pk": rp["n_pk"],
+                # ---- 旧互換 ----
+                "lane": rp["lane"], "is_blocked": rp["blocked"], "act": rp["act"],
+                "cd_left": rp["cd_left"], "why": rp["why"],
             })
-                    
+        # i + delay は単調なので frame 昇順は元の順序と同じ (sorted は安定ソート → 同フレームの両手も順序保存)
         return sorted(preds, key=lambda p: p["frame"])
+
+    def query_weak_peaks(self, f_lo, f_hi, hand=None, cols=None, frac=0.4, top_k=2):
+        """Tier-2 オンデマンド問い合わせ。f_lo/f_hi は『推定打鍵フレーム(イベントの frame と同じ座標)』。
+        直近の simulate_detection の acts/閾値/遅延/採用済みイベントを使い、閾値未満の弱ピークを返す。
+        ※ simulate_detection を別パラメータで再実行すると last_* が上書きされるので、問い合わせは先に行うこと。"""
+        d = self.last_delay
+        accepted = [(e["i"], e["lane"]) for e in self.last_raw_preds if not e["blocked"]]
+        evs = find_weak_peaks(self.last_acts, self.last_flow_thresh, f_lo - d, f_hi - d, frac=frac, hand=hand, cols=cols,
+                              excluded=EXCLUDED_LANES, accepted=accepted, min_gap=self.last_hard_gap,
+                              top_k=top_k, cand_win=self.last_cand_win)
+        for e in evs:
+            e["frame"] = e["i"] + d
+            e["cands"] = [(to_col(l), s) for l, s in e["cands"]]    # 画面レーン → 物理列 (lane は旧互換のまま画面レーン)
+        return evs
