@@ -20,11 +20,43 @@ BEST_PARAMS = {
     "echo_ratio": 0.934,
     "k_median": 0.105,
     "flow": {
-        "fb_winsize": 7, "fb_poly_n": 7, "fb_poly_sigma": 1.8, "flow_thresh": 686.2,
+        "fb_winsize": 7, "fb_poly_n": 7, "fb_poly_sigma": 1.8,
+        # 打鍵検知閾値は絶対値(px)ではなく key_pitch 比で持つ。実際の閾値 = thresh_from_ratio(ratio, key_pitch)
+        # 001: 686.2 / key_pitch 94.74 = 7.243 (従来値 686.2 を再現)
+        "flow_thresh_ratio": 7.243,
         "lane_weights": [1.537, 1.392, 1.314, 1.451, 2.318, 1.677, 2.318, 1.451, 1.314, 1.392, 1.537],
         "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
     }
 }
+
+# ==========================================
+# 打鍵検知の閾値 = key_pitch 比 (カメラ距離・手の大きさへの適応)
+#   レーン幅・集計領域の高さは key_pitch 比で決まるが、閾値だけがピクセル絶対値だったので揃える。
+#   閾値 (acts と同じ単位) = ratio * key_pitch ** THRESH_PITCH_EXP
+#     EXP=1.0 : key_pitch に比例 (既定 = 「キーピッチ比」)
+#     EXP=2.0 : 次元解析に合わせる場合。映像全体が s 倍になると フロー量 ∝ s・動く画素数 ∝ s^2 なので
+#               acts = 領域内の下向きフロー総和 / sqrt(動いた画素数) ∝ s^3 / s = s^2 (理想化した見積もり)
+#   EXP を変えたら BEST_PARAMS["flow"]["flow_thresh_ratio"] も ratio_from_thresh で換算し直すこと。
+# ==========================================
+THRESH_PITCH_EXP = 1.0
+THRESH_RATIO_MAX = 300.0     # これを超える ratio は『絶対値(px)を渡した』誤用とみなして止める (旧 flow_thresh=686.2 など)
+
+def thresh_from_ratio(ratio, key_pitch):
+    """key_pitch 比 -> 閾値 (acts と同じ単位)。ratio はスカラーでもレーン別配列でもよい。"""
+    kp = float(key_pitch)
+    if not (kp > 0):
+        raise ValueError(f"key_pitch が不正: {key_pitch!r}")
+    r = np.asarray(ratio, dtype=float)
+    if np.any(r > THRESH_RATIO_MAX):
+        raise ValueError(f"thresh_ratio={ratio!r} が大きすぎます。key_pitch 比 (EXP=1 なら 001 で約 7.2) を渡してください。"
+                         "絶対値(px)を渡していませんか?")
+    t = r * kp ** THRESH_PITCH_EXP
+    return float(t) if t.ndim == 0 else t
+
+def ratio_from_thresh(thresh, key_pitch):
+    """閾値 (acts と同じ単位) -> key_pitch 比。thresh_from_ratio の逆変換。"""
+    t = np.asarray(thresh, dtype=float) / float(key_pitch) ** THRESH_PITCH_EXP
+    return float(t) if t.ndim == 0 else t
 
 ALIAS = {
     "semicolon": ";", "slash": "/", "comma": ",", "period": ".",
@@ -381,6 +413,8 @@ class OpticalFlowInferenceEngine:
         if calib[0] is None: raise RuntimeError("空間キャリブレーションに失敗しました")
         self.anchor_y, self.lane_boundaries, self.key_pitch, _, _, self.lower_skin, self.upper_skin = calib
         print(f"  -> キャリブレーション完了: キーピッチ={self.key_pitch:.2f}px")
+        _r = BEST_PARAMS["flow"]["flow_thresh_ratio"]
+        print(f"  -> 既定の検出閾値: {_r} × キーピッチ = {thresh_from_ratio(_r, self.key_pitch):.1f}")
         
         self.gt_df = pd.read_csv(csv_path)
         impact_df = self.gt_df[self.gt_df['is_impact'] == 1]
@@ -471,13 +505,18 @@ class OpticalFlowInferenceEngine:
                 acts[:, j] = np.where(n > 0, s / np.sqrt(np.maximum(n, 1)) * weights[j], 0)
         return acts
 
-    def simulate_detection(self, winsize, poly_n, poly_sigma, flow_thresh,
+    def simulate_detection(self, winsize, poly_n, poly_sigma, thresh_ratio,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
                            lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
                            top_k=2, cand_win=1):
         """返り値: KeyEvent (dict) のリスト。採用(status="ok")も遮断(floor/cooldown)も含み frame 昇順。
         従来の `lane`/`is_blocked`/`act`/`cd_left`/`why` はそのまま読める。最適化(optuna)から呼ぶ場合は
-        top_k=1 を渡すと追加コストはほぼゼロ。"""
+        top_k=1 を渡すと追加コストはほぼゼロ。
+
+        thresh_ratio: 打鍵検知閾値の key_pitch 比 (スカラー、またはレーン別の長さ11配列)。
+          実際の閾値 flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch) を検出ループ・Tier-2・Del原因分析に使う。
+          絶対値(px)ではない点に注意 (旧 flow_thresh=686.2 のような値を渡すと ValueError)。"""
+        flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch)      # acts と同じ単位の絶対値
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
         
@@ -502,7 +541,8 @@ class OpticalFlowInferenceEngine:
 
         self.last_acts = acts.copy()
         self.last_delay = delay
-        self.last_flow_thresh = flow_thresh
+        self.last_flow_thresh = flow_thresh                            # 絶対値 (Del原因分析・Tier-2 はこちらを使う)
+        self.last_thresh_ratio, self.last_key_pitch = thresh_ratio, self.key_pitch
         self.last_raw_preds = raw_preds
         self.last_hard_gap, self.last_cand_win = hard_gap, cand_win   # Tier-2 問い合わせ用に保持
 
