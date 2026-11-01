@@ -29,8 +29,7 @@ BEST_PARAMS = {
         "lane_weights": [1.537, 1.392, 1.314, 1.451, 2.318, 1.677, 2.318, 1.451, 1.314, 1.392, 1.537],
         "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
     },
-    "emission": {"alpha": 0.9, "beta": 2.0, "beta_pk": 0.0, "beta_cd": 0.0,
-                 "delta": 0.05, "eps_k": 0.01, "lam": 1.0, "eps_u": 0.005},
+    "emission": {"alpha": 1.5091, "beta": 1.7922, "beta_pk": 0.0, "beta_cd": 0.0, "delta": 0.05, "eps_k": 0.01, "lam": 1.0, "eps_u": 0.005},
 }
 
 # ==========================================
