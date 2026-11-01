@@ -30,6 +30,10 @@ BEST_PARAMS = {
         "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
     },
     "emission": {"alpha": 1.5091, "beta": 1.7922, "beta_pk": 0.0, "beta_cd": 0.0, "delta": 0.05, "eps_k": 0.01, "lam": 1.0, "eps_u": 0.005},
+    "exist": {   # ★追加: 存在確率の重み。calibrate_exist.py が貼り付け用の行を出力する
+        "tier1": {"b0": -3.2, "rehit_s": 2.7, "rehit_l": 1.6},   # logit P(偽イベント) = b0 + Σ w·f
+        "tier2": {"b0": -1.55, "c0": 1.7},                        # logit P(欠落打鍵に当たる) = b0 + Σ w·f
+    },
 }
 
 # ==========================================
@@ -123,6 +127,9 @@ class KeyEvent(TypedDict, total=False):
     # ---- 後段(LM)向け列確率 (simulate_detection / query_weak_peaks に emission を渡したときだけ付く) ----
     p_col: List[float]      # 長さ10 = P(col=0..9)。総和1。col は物理キー列 (to_col 済み)
     p_entropy: float        # p_col のエントロピー [nats]。大きいほど「どの列か分からない」
+    # ---- 存在確率 (simulate_detection / query_weak_peaks に exist を渡したときだけ付く) ----
+    p_exist: float          # Tier-1: 本物の打鍵 (Ignored を含む) である確率 / Tier-2: 欠落打鍵に当たる確率
+    p_spur: float           # Tier-1 のみ: 偽イベント (Ins) である確率 = 1 - p_exist
 
 def _win_max(a, w):
     """各行を前後 w フレームの最大値に置換 (w=0 はコピー)。w=1 は既存のピーク判定と同じ先読み1フレームで済む。"""
@@ -252,6 +259,117 @@ def char_emission(q, M):
     """文字ごとのエミッション尤度 E(x) = Σ_c M[x,c]·q(c)。q: (10,) -> (n_keys,) / (T,10) -> (T,n_keys)。
     LM 側では gamma * log(E) として使う (gamma=1 が校正済み確率そのまま)"""
     return np.asarray(q) @ M.T
+
+# ==========================================
+# 存在確率 p_exist: 「このイベントは本物の打鍵か」 (検出・採用・遮断には触れない)
+#   Tier-1 (採用イベント) : p_spur = σ(b0 + Σ w_k f_k), p_exist = 1 - p_spur  (本物 = Correct/Sub/Ignored)
+#   Tier-2 (弱ピーク候補) : p_exist = σ(b0 + Σ w_k f_k) = 欠落打鍵 (Del) に当たる確率
+#   単独の足切りには使えない (P(偽) は高くても 4 割弱)。後段 LM が文脈と合わせて使う。
+# ==========================================
+EXIST_T1_FEATS = ("rehit_s", "rehit_l", "logstr", "adj_prev", "coincide")
+EXIST_T2_FEATS = ("c0", "str2", "near_blk", "adj_acc")
+REHIT_S, REHIT_L = 5, 11     # 同レーン再打鍵の区切り [F] (evaluate.py の 0-5F / 6-11F と同じ)
+ADJ_DT = 6                   # 隣の指の共動を疑う: 同手の直前打鍵からの最大フレーム差
+COINC_DT = 1                 # 両手の採用イベントが同時とみなすフレーム差
+STR_CAP = 2.5                # strength の飽和値
+
+def _num(x):
+    return None if x is None or (isinstance(x, float) and np.isnan(x)) else x
+
+def _top_col(e):
+    """KeyEvent (cands あり) でも CSV 行 (col1 のみ) でも Top-1 列を返す"""
+    return int(e["cands"][0][0]) if e.get("cands") else int(e["col1"])
+
+def _sigmoid(z):
+    return 1.0 / (1.0 + np.exp(-z))
+
+def exist_logit(F, w):
+    """z = b0 + Σ w_k f_k (w に無い特徴量は 0 扱い)。F: {名前: (n,) 配列}"""
+    n = len(next(iter(F.values()))) if F else 0
+    z = np.full(n, float(w.get("b0", 0.0)))
+    for k, v in F.items(): z += float(w.get(k, 0.0)) * v
+    return z
+
+def exist_feats_t1(events):
+    """採用イベント (tier 1, status "ok") の特徴量。events は frame 昇順 (KeyEvent でも CSV 行 dict でもよい)。
+    返り値: (events 内の添字のリスト, {特徴量名: (n,) 配列})"""
+    acc = [i for i, e in enumerate(events) if e.get("status", "ok") == "ok" and e.get("tier", 1) == 1]
+    F = {k: np.zeros(len(acc)) for k in EXIST_T1_FEATS}
+    frames = {h: np.array([events[i]["frame"] for i in acc if events[i]["hand"] == h], dtype=float) for h in ("R", "L")}
+    last_col = {}                                         # 手ごとの直前の採用列
+    for j, i in enumerate(acc):
+        e = events[i]; h = e["hand"]; c = _top_col(e)
+        dl, dh, st = _num(e.get("dt_lane")), _num(e.get("dt_hand")), _num(e.get("strength"))
+        if dl is not None:
+            F["rehit_s"][j] = dl <= REHIT_S
+            F["rehit_l"][j] = REHIT_S < dl <= REHIT_L
+        if st is not None and np.isfinite(st) and st > 0:
+            F["logstr"][j] = np.log(min(float(st), STR_CAP) / 1.5)
+        if dh is not None and dh <= ADJ_DT and h in last_col and abs(c - last_col[h]) == 1:
+            F["adj_prev"][j] = 1.0
+        other = frames["L" if h == "R" else "R"]
+        if len(other) and np.min(np.abs(other - e["frame"])) <= COINC_DT:
+            F["coincide"][j] = 1.0
+        last_col[h] = c
+    return acc, F
+
+def tier2_context(cands, events, indep_tol=3):
+    """Tier-2 候補の文脈。evaluate.py の _cand_context と同じ定義 (校正に使う CSV と実行時で同じ特徴量にする)"""
+    blk = {h: [int(e["frame"]) for e in events if e.get("is_blocked", False) and e["hand"] == h] for h in ("R", "L")}
+    acc = {h: [(int(e["frame"]), _top_col(e)) for e in events if not e.get("is_blocked", False) and e["hand"] == h]
+           for h in ("R", "L")}
+    out = []
+    for c in cands:
+        h, f = c["hand"], int(c["frame"])
+        d_blk = min((abs(f - x) for x in blk[h]), default=None)
+        near = min(acc[h], key=lambda t: (abs(f - t[0]), t[0]), default=None)
+        out.append(dict(near_blocked=d_blk is not None and d_blk <= indep_tol,
+                        d_same=abs(f - near[0]) if near else None,
+                        dcol_acc=abs(_top_col(c) - near[1]) if near else None))
+    return out
+
+def exist_feats_t2(cands, ctx):
+    """Tier-2 候補の特徴量。cands と ctx は同じ長さ (校正時は同じ CSV 行を両方に渡してよい)"""
+    F = {k: np.zeros(len(cands)) for k in EXIST_T2_FEATS}
+    for j, (c, x) in enumerate(zip(cands, ctx)):
+        F["c0"][j] = _top_col(c) == 0
+        F["str2"][j] = (float(c["strength"]) - 0.7) / 0.3
+        F["near_blk"][j] = bool(x["near_blocked"])
+        ds, dc = _num(x.get("d_same")), _num(x.get("dcol_acc"))
+        F["adj_acc"][j] = ds is not None and dc is not None and ds <= ADJ_DT and dc <= 1
+    return F
+
+def get_exist_params(path=None):
+    """{"tier1": {...}, "tier2": {...}} を返す。path (JSON) があればそれを、無ければ BEST_PARAMS["exist"]"""
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("params", d)
+    return BEST_PARAMS.get("exist", {"tier1": {"b0": -3.0}, "tier2": {"b0": -1.0}})
+
+def _resolve_exist(exist):
+    """None/False -> None (存在確率なし) / dict -> そのまま / True など -> BEST_PARAMS["exist"]"""
+    if exist is None or exist is False: return None
+    return exist if isinstance(exist, dict) else get_exist_params()
+
+def attach_exist_probs(events, params=None):
+    """採用イベントに p_exist / p_spur を付与 (in-place)。遮断・弱ピークには付けない"""
+    params = params if params is not None else get_exist_params()
+    acc, F = exist_feats_t1(events)
+    if not acc: return events
+    ps = _sigmoid(exist_logit(F, params.get("tier1", {})))
+    for i, p in zip(acc, ps):
+        events[i]["p_spur"], events[i]["p_exist"] = float(p), float(1.0 - p)
+    return events
+
+def attach_exist_probs_t2(cands, events, params=None, indep_tol=3):
+    """Tier-2 候補に p_exist を付与 (in-place)。events = 直近の simulate_detection の全イベント (採用+遮断)"""
+    params = params if params is not None else get_exist_params()
+    if not cands: return cands
+    F = exist_feats_t2(cands, tier2_context(cands, events, indep_tol))
+    for c, p in zip(cands, _sigmoid(exist_logit(F, params.get("tier2", {})))):
+        c["p_exist"] = float(p)
+    return cands
 
 # ==========================================
 # 共通DPアライメント・スコア計算 (新バージョン)
@@ -625,7 +743,7 @@ class OpticalFlowInferenceEngine:
     def simulate_detection(self, winsize, poly_n, poly_sigma, thresh_ratio,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
                            lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
-                           top_k=2, cand_win=1, emission=None):
+                           top_k=2, cand_win=1, emission=None, exist=None):
         """返り値: KeyEvent (dict) のリスト。採用(status="ok")も遮断(floor/cooldown)も含み frame 昇順。
         従来の `lane`/`is_blocked`/`act`/`cd_left`/`why` はそのまま読める。最適化(optuna)から呼ぶ場合は
         top_k=1 を渡すと追加コストはほぼゼロ。
@@ -636,9 +754,14 @@ class OpticalFlowInferenceEngine:
 
         thresh_ratio: 打鍵検知閾値の key_pitch 比 (スカラー、またはレーン別の長さ11配列)。
           実際の閾値 flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch) を検出ループ・Tier-2・Del原因分析に使う。
-          絶対値(px)ではない点に注意 (旧 flow_thresh=686.2 のような値を渡すと ValueError)。"""
+          絶対値(px)ではない点に注意 (旧 flow_thresh=686.2 のような値を渡すと ValueError)。
+          
+        exist: None=存在確率なし (従来どおり。optuna からはこれ) / True=BEST_PARAMS["exist"] を使用 / dict=その重みを使用。
++         指定すると採用イベントに p_exist / p_spur が付く。直近のイベント列は self.last_events に保持される (Tier-2 の文脈用)。  
+        """
         flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch) 
         em = _resolve_emission(emission)
+        ex = _resolve_exist(exist)
         if em is not None: top_k = max(top_k, N_HAND_COLS)      # acts と同じ単位の絶対値
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
@@ -688,13 +811,17 @@ class OpticalFlowInferenceEngine:
         preds = sorted(preds, key=lambda p: p["frame"])
         if em is not None:
             attach_col_probs(preds, em, thr_default=float(np.mean(flow_thresh)))
+        if ex is not None:
+            attach_exist_probs(preds, ex)
+        self.last_events = preds            # Tier-2 の文脈特徴量 (遮断イベントの肩・直近の採用イベント) 用
         return preds
 
-    def query_weak_peaks(self, f_lo, f_hi, hand=None, cols=None, frac=0.4, top_k=2, emission=None):
+    def query_weak_peaks(self, f_lo, f_hi, hand=None, cols=None, frac=0.4, top_k=2, emission=None, exist=None):
         """Tier-2 オンデマンド問い合わせ。f_lo/f_hi は『推定打鍵フレーム(イベントの frame と同じ座標)』。
         直近の simulate_detection の acts/閾値/遅延/採用済みイベントを使い、閾値未満の弱ピークを返す。
         ※ simulate_detection を別パラメータで再実行すると last_* が上書きされるので、問い合わせは先に行うこと。"""
         em = _resolve_emission(emission)
+        ex = _resolve_exist(exist)
         if em is not None: top_k = max(top_k, N_HAND_COLS)
         d = self.last_delay
         accepted = [(e["i"], e["lane"]) for e in self.last_raw_preds if not e["blocked"]]
@@ -706,4 +833,6 @@ class OpticalFlowInferenceEngine:
             e["cands"] = [(to_col(l), s) for l, s in e["cands"]]    # 画面レーン → 物理列 (lane は旧互換のまま画面レーン)
         if em is not None:
             attach_col_probs(evs, em, thr_default=float(np.mean(self.last_flow_thresh)))
+        if ex is not None:
+            attach_exist_probs_t2(evs, self.last_events, ex)
         return evs
