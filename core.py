@@ -4,8 +4,10 @@ import pandas as pd
 import os
 import gc
 import math
+import json
 import mediapipe as mp
 from typing import List, Optional, Tuple, TypedDict
+from dataclasses import dataclass, fields
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -26,7 +28,9 @@ BEST_PARAMS = {
         "flow_thresh_ratio": 7.243,
         "lane_weights": [1.537, 1.392, 1.314, 1.451, 2.318, 1.677, 2.318, 1.451, 1.314, 1.392, 1.537],
         "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
-    }
+    },
+    "emission": {"alpha": 0.9, "beta": 2.0, "beta_pk": 0.0, "beta_cd": 0.0,
+                 "delta": 0.05, "eps_k": 0.01, "lam": 1.0, "eps_u": 0.005},
 }
 
 # ==========================================
@@ -117,6 +121,9 @@ class KeyEvent(TypedDict, total=False):
     act: float              # Top-1 の acts[i, lane]
     is_blocked: bool        # status != "ok"
     why: str                # "" / "floor" / "cooldown"
+    # ---- 後段(LM)向け列確率 (simulate_detection / query_weak_peaks に emission を渡したときだけ付く) ----
+    p_col: List[float]      # 長さ10 = P(col=0..9)。総和1。col は物理キー列 (to_col 済み)
+    p_entropy: float        # p_col のエントロピー [nats]。大きいほど「どの列か分からない」
 
 def _win_max(a, w):
     """各行を前後 w フレームの最大値に置換 (w=0 はコピー)。w=1 は既存のピーク判定と同じ先読み1フレームで済む。"""
@@ -135,6 +142,117 @@ def _lane_conf(cands):
     if len(cands) < 2: return 1.0
     a1, a2 = cands[0][1], cands[1][1]
     return float(a1 / (a1 + a2)) if (a1 + a2) > 0 else 1.0
+# ==========================================
+# 列確率 (Emission Probability): 後段(LM)へ渡す P(col=0..9)
+#   検出ロジック (採用/遮断/Top-1/Del) には一切触れない = Col CER は不変。cands・閾値・n_pk・cd_left から
+#   「同手の候補列の softmax」+「Top-1 近傍カーネル」+「全10列の一様床」の混合分布を作る。
+#     u_c = alpha*log(s_c/thr + delta) + (beta + beta_pk*[n_pk>=2] + beta_cd*[cd_left>0]) * [c == Top-1]
+#     P   = (1-eps_k-eps_u)*softmax(u; 同手の候補列) + eps_k*Kern(|c-Top1|; lam) + eps_u/10
+#   パラメータは calibrate_emission.py が校正し、BEST_PARAMS["emission"] / emission_params.json に出力する。
+# ==========================================
+N_COLS = 10          # col 0..9 (col 10 = 除外レーンは確率を持たない)
+N_HAND_COLS = 5      # 1 本の手の候補列数 (除外レーン考慮後)
+
+@dataclass(frozen=True)
+class EmissionParams:
+    alpha: float = 0.9      # スコア比の指数 (1.0 = 生スコア比そのまま)
+    beta: float = 2.0       # 検出ロジックが選んだ Top-1 列へのボーナス [logit]
+    beta_pk: float = 0.0    # n_pk>=2 (同手同フレームに複数ピーク) のときの beta 加算 (通常 <0)
+    beta_cd: float = 0.0    # cd_left>0 (クールダウン中の採用) のときの beta 加算
+    delta: float = 0.05     # スコア床 (thr 比)。固定
+    eps_k: float = 0.01     # Top-1 近傍の列へ回す質量 (距離カーネル)
+    lam: float = 1.0        # 近傍カーネルの減衰長 [列]
+    eps_u: float = 0.005    # 全10列へ一様に回す質量 (手またぎ誤り・DP 併合ノイズの保険)
+
+    @classmethod
+    def from_dict(cls, d):
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: float(v) for k, v in d.items() if k in names})
+
+def get_emission_params(path=None):
+    """path (JSON) があればそれを、無ければ BEST_PARAMS["emission"] を返す。JSON は {"params": {...}} でも {...} でもよい"""
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return EmissionParams.from_dict(d.get("params", d))
+    return EmissionParams.from_dict(BEST_PARAMS.get("emission", {}))
+
+def _resolve_emission(emission):
+    """None/False -> None (列確率なし) / EmissionParams -> そのまま / True など -> BEST_PARAMS["emission"]"""
+    if emission is None or emission is False: return None
+    return emission if isinstance(emission, EmissionParams) else get_emission_params()
+
+def event_thr(ev, default=1.0):
+    """イベントの検出閾値 = act / strength (スカラー閾値でもレーン別閾値でも成り立つ)。strength が不正なら default"""
+    s, a = ev.get("strength"), ev.get("act")
+    if s is None or a is None or not np.isfinite(s) or s <= 0: return float(default)
+    return float(a) / float(s)
+
+def col_probs_batch(cols, scores, thr, n_pk, cd_left, p=None, n_cols=N_COLS):
+    """候補列(物理列)・スコア -> P(col) (N, n_cols)。校正 (calibrate_emission.py) と実行時で同じ関数を使う。
+      cols   (N,K) int   : cands の列。cols[:,0] が検出ロジックの Top-1。無効は -1
+      scores (N,K) float : cands のスコア (cs = 前後1フレームの最大値)
+      thr    (N,)        : そのイベントの検出閾値 = act/strength (acts と同じ単位)
+      n_pk, cd_left (N,) : 同手同フレームのピーク数 / Top-1 レーンのクールダウン残り"""
+    p = p if p is not None else get_emission_params()
+    cols, scores = np.asarray(cols, dtype=int), np.asarray(scores, dtype=float)
+    N, K = cols.shape
+    thr = np.maximum(np.asarray(thr, dtype=float), 1e-9)
+    valid = (cols >= 0) & (cols < n_cols)
+    if not valid[:, 0].all(): raise ValueError("cands[0] (Top-1) が col0-9 の範囲外のイベントがあります")
+    b = p.beta + p.beta_pk * (np.asarray(n_pk) >= 2) + p.beta_cd * (np.asarray(cd_left) > 0)       # (N,)
+    u = p.alpha * np.log(np.maximum(scores, 0.0) / thr[:, None] + p.delta)                          # (N,K)
+    u[:, 0] += b                                                                                    # Top-1 にピークボーナス
+    U = np.full((N, n_cols), -np.inf)                                                               # 候補にない列は softmax から除外
+    rows = np.broadcast_to(np.arange(N)[:, None], (N, K))
+    U[rows[valid], cols[valid]] = u[valid]
+    q = np.exp(U - U.max(axis=1, keepdims=True))
+    q /= q.sum(axis=1, keepdims=True)
+    d = np.abs(np.arange(n_cols)[None, :] - cols[:, :1])                                            # Top-1 からの列距離
+    k = np.where(d > 0, np.exp(-d / max(p.lam, 1e-6)), 0.0)
+    k /= k.sum(axis=1, keepdims=True)
+    return (1.0 - p.eps_k - p.eps_u) * q + p.eps_k * k + p.eps_u / n_cols
+
+def _pack_events(events, thr_default=1.0):
+    """KeyEvent のリスト -> col_probs_batch の入力配列"""
+    K = max((len(e["cands"]) for e in events), default=1)
+    N = len(events)
+    cols, scores = np.full((N, K), -1, dtype=int), np.zeros((N, K))
+    thr, n_pk, cd = np.empty(N), np.ones(N, dtype=int), np.zeros(N, dtype=int)
+    for i, e in enumerate(events):
+        for j, (c, s) in enumerate(e["cands"]): cols[i, j], scores[i, j] = c, s
+        thr[i], n_pk[i], cd[i] = event_thr(e, thr_default), e.get("n_pk", 1), e.get("cd_left", 0)
+    return cols, scores, thr, n_pk, cd
+
+def col_probs(ev, params=None, thr_default=1.0):
+    """1 イベント -> P(col) (長さ10 の ndarray)。cands は to_col 済みの物理列であること"""
+    return col_probs_batch(*_pack_events([ev], thr_default), p=params)[0]
+
+def attach_col_probs(events, params=None, thr_default=1.0):
+    """各 KeyEvent に p_col (list[10]) と p_entropy を付与して返す (in-place)"""
+    if not events: return events
+    P = col_probs_batch(*_pack_events(events, thr_default), p=params)
+    H = -(P * np.log(np.maximum(P, 1e-12))).sum(axis=1)
+    for e, pr, h in zip(events, P, H):
+        e["p_col"], e["p_entropy"] = pr.tolist(), float(h)
+    return events
+
+def key_col_matrix(lane_map=TOLERANT_LANE_MAP, n_cols=N_COLS, extra=None):
+    """M[x,c] = P(col c | key x)。許容列に均等配分。col10 のみのキー (enter/backspace/shift) は除外。
+    extra={"minus": [8, 9]} のように足せる (日本語の長音 '-' など。現状 IGNORE_KEYS で評価対象外)"""
+    m = {normalize_key(k): v for k, v in lane_map.items()}
+    if extra: m.update(extra)
+    keys = sorted(k for k, cs in m.items() if any(c < n_cols for c in cs))
+    M = np.zeros((len(keys), n_cols))
+    for i, k in enumerate(keys):
+        cs = [c for c in m[k] if c < n_cols]
+        M[i, cs] = 1.0 / len(cs)
+    return keys, M
+
+def char_emission(q, M):
+    """文字ごとのエミッション尤度 E(x) = Σ_c M[x,c]·q(c)。q: (10,) -> (n_keys,) / (T,10) -> (T,n_keys)。
+    LM 側では gamma * log(E) として使う (gamma=1 が校正済み確率そのまま)"""
+    return np.asarray(q) @ M.T
 
 # ==========================================
 # 共通DPアライメント・スコア計算 (新バージョン)
@@ -508,15 +626,21 @@ class OpticalFlowInferenceEngine:
     def simulate_detection(self, winsize, poly_n, poly_sigma, thresh_ratio,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
                            lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
-                           top_k=2, cand_win=1):
+                           top_k=2, cand_win=1, emission=None):
         """返り値: KeyEvent (dict) のリスト。採用(status="ok")も遮断(floor/cooldown)も含み frame 昇順。
         従来の `lane`/`is_blocked`/`act`/`cd_left`/`why` はそのまま読める。最適化(optuna)から呼ぶ場合は
         top_k=1 を渡すと追加コストはほぼゼロ。
 
+        emission: None=列確率なし (従来どおり。optuna からはこれ。追加コストなし) / True=BEST_PARAMS["emission"] を使用 /
+          EmissionParams=その値を使用。指定すると top_k は 5 以上に引き上げられ、各イベントに p_col (長さ10) と
+          p_entropy が付く。検出・採用・遮断の判定は一切変わらない。
+
         thresh_ratio: 打鍵検知閾値の key_pitch 比 (スカラー、またはレーン別の長さ11配列)。
           実際の閾値 flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch) を検出ループ・Tier-2・Del原因分析に使う。
           絶対値(px)ではない点に注意 (旧 flow_thresh=686.2 のような値を渡すと ValueError)。"""
-        flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch)      # acts と同じ単位の絶対値
+        flow_thresh = thresh_from_ratio(thresh_ratio, self.key_pitch) 
+        em = _resolve_emission(emission)
+        if em is not None: top_k = max(top_k, N_HAND_COLS)      # acts と同じ単位の絶対値
         S, C = self.get_or_build_profiles(winsize, poly_n, poly_sigma)
         acts = self._compute_lane_acts_fast(S, C, lane_weights, lane_alphas_ratio)
         
@@ -562,13 +686,17 @@ class OpticalFlowInferenceEngine:
                 "lane": rp["lane"], "is_blocked": rp["blocked"], "act": rp["act"],
                 "cd_left": rp["cd_left"], "why": rp["why"],
             })
-        # i + delay は単調なので frame 昇順は元の順序と同じ (sorted は安定ソート → 同フレームの両手も順序保存)
-        return sorted(preds, key=lambda p: p["frame"])
+        preds = sorted(preds, key=lambda p: p["frame"])
+        if em is not None:
+            attach_col_probs(preds, em, thr_default=float(np.mean(flow_thresh)))
+        return preds
 
-    def query_weak_peaks(self, f_lo, f_hi, hand=None, cols=None, frac=0.4, top_k=2):
+    def query_weak_peaks(self, f_lo, f_hi, hand=None, cols=None, frac=0.4, top_k=2, emission=None):
         """Tier-2 オンデマンド問い合わせ。f_lo/f_hi は『推定打鍵フレーム(イベントの frame と同じ座標)』。
         直近の simulate_detection の acts/閾値/遅延/採用済みイベントを使い、閾値未満の弱ピークを返す。
         ※ simulate_detection を別パラメータで再実行すると last_* が上書きされるので、問い合わせは先に行うこと。"""
+        em = _resolve_emission(emission)
+        if em is not None: top_k = max(top_k, N_HAND_COLS)
         d = self.last_delay
         accepted = [(e["i"], e["lane"]) for e in self.last_raw_preds if not e["blocked"]]
         evs = find_weak_peaks(self.last_acts, self.last_flow_thresh, f_lo - d, f_hi - d, frac=frac, hand=hand, cols=cols,
@@ -577,4 +705,6 @@ class OpticalFlowInferenceEngine:
         for e in evs:
             e["frame"] = e["i"] + d
             e["cands"] = [(to_col(l), s) for l, s in e["cands"]]    # 画面レーン → 物理列 (lane は旧互換のまま画面レーン)
+        if em is not None:
+            attach_col_probs(evs, em, thr_default=float(np.mean(self.last_flow_thresh)))
         return evs
