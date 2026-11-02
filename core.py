@@ -30,11 +30,9 @@ BEST_PARAMS = {
         "lane_alphas_ratio": [{'top': 2.392, 'bottom': 0.267}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.277, 'bottom': 1.407}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.937, 'bottom': 0.456}, {'top': 0.221, 'bottom': 1.284}, {'top': 0.277, 'bottom': 1.407}, {'top': 2.671, 'bottom': 1.423}, {'top': 0.762, 'bottom': 1.204}, {'top': 2.392, 'bottom': 0.267}]
     },
     "emission": {"alpha": 1.5091, "beta": 1.7922, "beta_pk": 0.0, "beta_cd": 0.0, "delta": 0.05, "eps_k": 0.01, "lam": 1.0, "eps_u": 0.005},
-    "exist": {   # ★追加: 存在確率の重み。calibrate_exist.py が貼り付け用の行を出力する
-        "tier1": {"b0": -3.2, "rehit_s": 2.7, "rehit_l": 1.6},   # logit P(偽イベント) = b0 + Σ w·f
-        "tier2": {"b0": -1.55, "c0": 1.7},                        # logit P(欠落打鍵に当たる) = b0 + Σ w·f
-    },
+    "exist": {"tier1": {"b0": -3.2671, "rehit_s": 2.6434, "rehit_l": 1.0355, "logstr": -0.8398, "adj_prev": 0.7138, "coincide": 2.0429}, "tier2": {"b0": -1.55, "c0": 1.7}},
 }
+
 
 # ==========================================
 # 打鍵検知の閾値 = key_pitch 比 (カメラ距離・手の大きさへの適応)
