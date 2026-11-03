@@ -101,6 +101,23 @@ class Session:
 # ============================================================
 # 小道具
 # ============================================================
+def sweep(S: Session, overrides, vids=None, kinds=ALL_KINDS):
+    """DecoderConfig の差分ごとに offline デコードし、出力キー数と S/D/I を表にする。overrides = [(名前, {設定名: 値}), ...]"""
+    vids = list(vids or S.vids)
+    rows = []
+    for name, ov in overrides:
+        c = dataclasses.replace(S.cfg, **ov)
+        scs, nout = [], 0
+        for v in vids:
+            d = decode_offline(S.fac, c, select(S.vds[v].events, kinds))
+            scs.append(score(S.vds[v], d["key_string"], d["text"], S.fac.A))
+            nout += len(d["key_string"])
+        p = pooled(scs)
+        rows.append({"条件": name, "出力キー数": f"{nout} / GT {p['n']}", "letter CER": f"{p['cer']:.2%}",
+                     "S/D/I": f"{p['S']}/{p['D']}/{p['I']}", "かな CER": f"{p['kcer']:.2%}"})
+        print(f"  ... {name}: 出力 {nout} / GT {p['n']}, CER {p['cer']:.2%}")
+    S.say(tbl(rows))
+
 def tbl(rows) -> str:
     return pd.DataFrame(rows).to_markdown(index=False, disable_numparse=True)
 
@@ -338,6 +355,8 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
                     arrive = max(ev.u, int(ok_u[k]))
             ev.arrive = arrive
             events.append(ev)
+    elif not opt.no_weak:
+        print(f"[{vid}] 警告: {p_t2} がありません → Tier-2 弱ピークなしで評価します")
 
     # --- GT (文字キーのみ) / 非文字キーの位置 / 対応づけ済みイベント ---
     st = me["Status"].astype(str)
@@ -759,6 +778,9 @@ def summarize(S: Session):
     off = pooled([per[v][L_OFF] for v in vids])
     rt = pooled([per[v][L_RT] for v in vids])
     notes = []
+    if off["D"] > 0.5 * off["n"]:
+        notes.append(f"★ offline の出力が GT の半分未満 (脱落 {off['D']}/{off['n']}): 全スキップ側に崩壊。"
+                    "存在項・列尤度・間隔項のバランスを sweep で切り分ける")
     if L_B1 in per[vids[0]]:
         b1 = pooled([per[v][L_B1] for v in vids])
         if off["cer"] >= b1["cer"]:
@@ -779,7 +801,7 @@ def summarize(S: Session):
 # 重みの調整 (座標探索) と交差検証
 # ============================================================
 GRID = {"w_l": (0.6, 0.8, 1.0, 1.25, 1.6), "w_e": (0.6, 0.8, 1.0, 1.25, 1.6), "w_x": (0.75, 1.0, 1.5, 2.0, 3.0),
-        "w_t": (0.0, 0.5, 1.0, 1.5), "w_g": (0.5, 1.0, 1.5), "kappa_p": (0.0, 0.5, 1.0)}
+        "w_t": (0.0, 0.5, 1.0, 1.5), "w_g": (0.5, 1.0, 1.5), "kappa_p": (0.0, 0.5, 1.0, 1.5)}
 
 
 def tune(fac, cfg0, vds, passes=2, say=None):
@@ -867,7 +889,7 @@ ABLATIONS = [
     ("ゴーストなし m_max=0", {"m_max": 0}, ALL_KINDS, None),
     ("LM なし w_l=0 (オートマトンだけ)", {"w_l": 0.0}, ALL_KINDS, None),
     ("列確率なし w_e=0 (LM + タイミングだけ)", {"w_e": 0.0}, ALL_KINDS, None),
-    ("列の事前補正 kappa_p=0.5", {"kappa_p": 0.5}, ALL_KINDS, None),
+    ("列の事前補正なし kappa_p=0", {"kappa_p": 0.0}, ALL_KINDS, None),     # ABLATIONS の kappa_p=0.5 の行と差し替え 
     ("ビーム幅 8", {"beam_width": 8}, ALL_KINDS, None),
     ("ビーム幅 48", {"beam_width": 48}, ALL_KINDS, None),
 ]

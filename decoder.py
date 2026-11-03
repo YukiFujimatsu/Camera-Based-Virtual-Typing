@@ -78,7 +78,8 @@ class DecoderConfig:
     w_t: float = 1.0            # 打鍵間隔
     w_g: float = 1.0            # ゴースト (検出漏れ率)
     gamma_e: float = 1.0        # logE の指数
-    kappa_p: float = 0.0        # 列の事前確率 (letter_prior から作る) で割る強さ。0=割らない
+    kappa_p: float = 1.0        # 列の事前確率 (letter_prior から作る) で割る強さ。0=割らない
+    col_prior_floor: float = 0.02 # 列の事前確率の下限 (まれな列 col9 などで尤度比が暴れないように)
     # --- 探索 ---
     beam_width: int = 24
     beam_delta: float = 12.0    # 最良からこの nats 以内だけ残す
@@ -88,7 +89,7 @@ class DecoderConfig:
     cache_size: int = 50000
     # --- 欠落 (ゴースト) ---
     m_max: int = 2
-    k_ghost: int = 6            # ゴーストに使う文字数 (LM 上位)
+    k_ghost: int = 4            # ゴーストに使う文字数 (LM 上位)
     ghost_min_gap: float = 8.0  # m 個のゴーストを許す最小間隔 = max(ghost_min_gap, ghost_gap_per*(m+1))
     ghost_gap_per: float = 4.0
     miss_col0: float = 0.25     # col0 (a/q/z) の検出漏れ率
@@ -118,6 +119,11 @@ class DecoderConfig:
     a_max: int = 45             # これより古い打鍵は確定 [F]
     p_flush: int = 40           # この無入力で全確定 [F]
     conv_margin: float = 8.0    # 収束判定に使う仮説の範囲 (最良からの nats)
+    
+    ghost_max_gap: float = 40.0   # これ以上の間隔は『休止』とみなしゴーストを入れない (上流の Tier-2 窓 pause=40F と同じ)
+    ghost_delta: float = 6.0      # 最良仮説からこの nats 以内の仮説だけゴーストを展開する
+    ghost_keep: int = 8           # 各 m で残すゴースト列の候補数 (スコア上位)
+    gap_ref: bool = True          # True: f_gap を基準密度 1/T̂ (偽イベントが任意の時刻に出る密度) で割る
 
     def to_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -274,7 +280,7 @@ class BeamCore:
         if cfg.kappa_p > 0:
             lp = np.full(26, 1.0 / 26) if letter_prior is None else np.asarray(letter_prior, float)
             cp = (lp / lp.sum()) @ Mn
-            self.col_prior = np.maximum(cp / cp.sum(), 1e-4)
+            self.col_prior = np.maximum(cp / cp.sum(), cfg.col_prior_floor)
         else:
             self.col_prior = None
         self.tempo = cfg.tempo0
@@ -325,7 +331,8 @@ class BeamCore:
         if m == 0 and gg <= cfg.burst_len:
             terms.append(math.log(cfg.eps_burst) - math.log(cfg.burst_len))
         mx = max(terms)
-        return mx + math.log(sum(math.exp(x - mx) for x in terms))
+        lse = mx + math.log(sum(math.exp(x - mx) for x in terms))
+        return lse + math.log(self.tempo) if cfg.gap_ref else lse       # 旧: return mx + math.log(...)
 
     def observe_interval(self, d):
         cfg = self.cfg
@@ -356,6 +363,7 @@ class BeamCore:
         wl, we, wg, wt = cfg.w_l, cfg.w_e, cfg.w_g, cfg.w_t
         out: Dict = {}
         gap_cache: Dict = {}
+        best0 = max(h.score for h in beam)
 
         for h in beam:
             # (1) スキップ
@@ -371,7 +379,7 @@ class BeamCore:
             g = None if t_last <= NEG // 2 else t - t_last
             th2 = (t, h.th[1]) if hi == 0 else (h.th[0], t)
             by_m = [[(h.score, h.state, h.ctx, ())]]
-            if g is not None:
+            if g is not None and g < cfg.ghost_max_gap and h.score >= best0 - cfg.ghost_delta:
                 for m in range(1, cfg.m_max + 1):
                     if g < max(cfg.ghost_min_gap, cfg.ghost_gap_per * (m + 1)):
                         break
@@ -381,6 +389,9 @@ class BeamCore:
                         top = trs if len(trs) <= cfg.k_ghost else sorted(trs, key=lambda r: -r[5])[:cfg.k_ghost]
                         for key, ki, st2, em, cx2, lp in top:
                             nxt.append((sc + wl * lp + wg * self.log_miss[ki], st2, cx2, gl + ((key, st2, em, cx2),)))
+                    if len(nxt) > cfg.ghost_keep:
+                        nxt.sort(key=lambda r: -r[0])
+                        del nxt[cfg.ghost_keep:]
                     by_m.append(nxt)
             for m, prefs in enumerate(by_m):
                 if g is None:
