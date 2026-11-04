@@ -29,8 +29,8 @@ import numpy as np
 import pandas as pd
 
 import romaji
-from romaji import L2I, LETTERS, KeyAutomaton, SpellTable
-from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, default_M, load_M
+from romaji import L2I, LETTERS, B_STATE, KeyAutomaton, SpellTable
+from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, Hyp, NEG, _HI, default_M, load_M
 from kana_lm import KanaLM
 
 WEAK_EID0 = 100000
@@ -321,6 +321,7 @@ class VideoData:
     gt_frames: List[int]
     gt_chunks: List[str]
     info: Dict
+    gt_pid: List[int] = dataclasses.field(default_factory=list)  # ← ここに追加！
 
 
 def _read(path):
@@ -365,7 +366,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
     pid = pd.to_numeric(me["Pred_ID"], errors="coerce").fillna(-1).astype(int)
     let = key.map(_is_letter)
     is_gt = st.isin(GT_ST)
-    L = pd.DataFrame({"key": key[is_gt & let], "fr": fr[is_gt & let]}).sort_values("fr", kind="mergesort")
+    L = pd.DataFrame({"key": key[is_gt & let], "fr": fr[is_gt & let], "pid": pid[is_gt & let]}).sort_values("fr", kind="mergesort")
     if L.empty:
         raise RuntimeError(f"[{vid}] GT の文字キーがありません")
     nl_frames = np.sort(fr[((st == "Ignored") | (is_gt & ~let)) & (fr >= 0)].to_numpy())
@@ -400,7 +401,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
     kc = Counter(e.kind for e in events)
     info = dict(kinds={k: kc.get(k, 0) for k in ALL_KINDS}, removed=dict(removed), n_nl=int(len(nl_frames)),
                 n_chunks=len(chunks))
-    return VideoData(vid, events, gt_keys, frames, chunks, info)
+    return VideoData(vid, events, gt_keys, frames, chunks, info, L["pid"].tolist())     # 最後の return を差し替え
 
 
 def pool_recall(vd: VideoData, M: np.ndarray, tol=3):
@@ -940,3 +941,132 @@ def run_timing(S: Session, vids=None):
 def save_report(S: Session, path="評価結果_decoder.txt"):
     S.rep.save(path)
     print(f"✅ レポートを '{path}' に保存しました。")
+
+# ============================================================
+# 診断: GT どおりの経路 / offline 最良 / realtime 最終 を同じ式で採点する
+# ============================================================
+def _take(core, st, cx, key):
+    for k, ki, st2, _em, cx2, lp in core.expand(st, cx):
+        if k == key:
+            return st2, cx2, lp, ki
+    return None
+
+
+def replay(core, events, plan):
+    """plan = {eid: (ゴーストのキー列, 採用キー)}。plan に無いイベントはスキップ。探索 (BeamCore.step) と同じ式で項別に採点する。
+    綴りとして遷移が無ければ状態を B に戻して再試行し、それでも無ければ罰 10 nats。テンポは tempo0 固定"""
+    cfg = core.cfg
+    core.tempo = cfg.tempo0
+    st, cx, th = B_STATE, core.lm.start_ctx, [NEG, NEG]
+    T = {"存在": 0.0, "LM": 0.0, "列尤度": 0.0, "間隔": 0.0, "ゴースト": 0.0, "無効罰": 0.0}
+    cnt = {"採用": 0, "ゴースト": 0, "状態戻し": 0, "無効": 0}
+    det = []
+    for ev in sorted(events, key=lambda e: (e.t, e.eid)):
+        pi = min(max(float(ev.pi), cfg.pi_min), cfg.pi_max)
+        if ev.eid not in plan:
+            T["存在"] += cfg.w_x * math.log(1.0 - pi)
+            continue
+        ghosts, key = plan[ev.eid]
+        d = dict(eid=ev.eid, kind=ev.kind, key=key, x=cfg.w_x * (math.log(pi) - math.log(1.0 - pi)),
+                 lm=0.0, e=0.0, t=0.0, g=0.0, col_ok=bool(core.M[L2I[key], int(np.argmax(ev.q))] > 0))
+        T["存在"] += cfg.w_x * math.log(pi)
+        tl = max(th)
+        if tl > NEG // 2:
+            d["t"] = cfg.w_t * core.log_gap(ev.t - tl, len(ghosts))
+            T["間隔"] += d["t"]
+        lE = core.logE(ev)
+        for ch, is_ghost in [(g, True) for g in ghosts] + [(key, False)]:
+            r = _take(core, st, cx, ch)
+            if r is None and st != B_STATE:
+                st = B_STATE
+                cnt["状態戻し"] += 1
+                r = _take(core, st, cx, ch)
+            if r is None:
+                T["無効罰"] -= 10.0
+                cnt["無効"] += 1
+                continue
+            st, cx, lp, ki = r
+            d["lm"] += cfg.w_l * lp
+            T["LM"] += cfg.w_l * lp
+            if is_ghost:
+                gg = cfg.w_g * core.log_miss[ki]
+                d["g"] += gg
+                T["ゴースト"] += gg
+                cnt["ゴースト"] += 1
+            else:
+                ee = cfg.w_e * lE[ki]
+                d["e"] += ee
+                T["列尤度"] += ee
+                cnt["採用"] += 1
+        th[_HI[ev.hand]] = ev.t
+        det.append(d)
+    T["終端"] = core.finish(Hyp(0.0, st, cx, tuple(th), None))[0]
+    return T, cnt, det
+
+
+def plan_from_keys(keys):
+    plan, gh = {}, []
+    for k in keys:
+        if k.ghost:
+            gh.append(k.key)
+        else:
+            plan[k.eid] = (tuple(gh), k.key)
+            gh = []
+    return plan
+
+
+def plan_oracle(vd, eids):
+    """GT の文字を順に並べ、対応づいたイベントがある文字はそのイベントで採用、欠落した文字は次の採用にゴーストとして付ける"""
+    plan, gh = {}, []
+    for key, pid in zip(vd.gt_keys, vd.gt_pid):
+        if pid >= 0 and pid in eids and pid not in plan:
+            plan[pid] = (tuple(gh), key)
+            gh = []
+        else:
+            gh.append(key)
+    return plan
+
+
+def diagnose(S: Session, vid=None):
+    vid = vid or S.dev[0]
+    vd, cfg, say = S.vds[vid], S.cfg, S.say
+    dec = S.fac.offline(cfg)
+    core = dec.core
+    r = dec.decode(vd.events)
+    rt = decode_realtime(S.fac, cfg, vd.events)
+    eids = {e.eid for e in vd.events}
+    paths = [("GT どおり (oracle)", plan_oracle(vd, eids)), ("offline 最良", plan_from_keys(r.keys)),
+             ("realtime 最終", plan_from_keys(rt["keys"]))]
+    say(f"\n{'=' * 72}\n 診断 動画 {vid}   (経路を探索と同じ式で再採点。テンポは固定なので探索スコアとは少しずれる)\n{'=' * 72}")
+    rows, tot, det = [], {}, {}
+    for name, plan in paths:
+        T, n, d = replay(core, vd.events, plan)
+        tot[name], det[name] = sum(T.values()), d
+        rows.append({"経路": name, "合計": f"{tot[name]:.1f}", **{k: f"{v:.1f}" for k, v in T.items()},
+                     "採用": n["採用"], "ゴースト": n["ゴースト"], "状態戻し": n["状態戻し"], "無効": n["無効"]})
+    say(tbl(rows))
+    say(f"  (参考) offline の探索スコア {r.score:.1f}")
+    o, b = tot["GT どおり (oracle)"], tot["offline 最良"]
+    say(f"  oracle - offline = {o - b:+.1f}  → " + ("【モデル誤り】GT どおりの経路の方が低スコア。目的関数が崩壊を好んでいる"
+                                                  if o < b else "【探索誤り】GT どおりの経路の方が高スコア。ビームが見つけられていない"))
+
+    df = pd.DataFrame(det["GT どおり (oracle)"])
+    if df.empty:
+        return
+    df["合計"] = df[["x", "lm", "e", "t", "g"]].sum(axis=1)
+    cls = [("列が正しく、採用が有利", df["col_ok"] & (df["合計"] >= 0)),
+           ("列が正しいのに、採用がスキップより不利", df["col_ok"] & (df["合計"] < 0)),
+           ("列が外れている (上流の誤り)", ~df["col_ok"])]
+    out = []
+    for lab, m in cls:
+        s = df[m]
+        out.append({"GT どおりの採用イベント": lab, "件数": len(s),
+                    **{nm: (f"{s[c].mean():+.2f}" if len(s) else "-") for nm, c in
+                       (("存在(採用-スキップ)", "x"), ("LM", "lm"), ("列尤度", "e"), ("間隔", "t"), ("ゴースト", "g"), ("合計", "合計"))}})
+    say("\n■ GT どおりの経路上で、イベントごとの『採用 - スキップ』の平均 (負 = スキップの方が高スコア)")
+    say(tbl(out))
+    bad = df[cls[1][1]]
+    if len(bad):
+        worst = min(("lm", "e", "t", "g"), key=lambda c: bad[c].mean())
+        nm = {"lm": "LM", "e": "列尤度", "t": "間隔", "g": "ゴースト"}[worst]
+        say(f"  → 採用が不利なイベントで最も負が大きい項: {nm} (平均 {bad[worst].mean():+.2f})。ここが崩壊の主因の候補")
