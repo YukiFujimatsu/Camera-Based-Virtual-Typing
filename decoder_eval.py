@@ -24,6 +24,8 @@ import os
 import time
 from collections import Counter, defaultdict
 from typing import Dict, List
+from scipy.optimize import minimize
+from scipy.special import gammaln, gammainc
 
 import numpy as np
 import pandas as pd
@@ -1043,12 +1045,13 @@ def diagnose(S: Session, vid=None):
         T, n, d = replay(core, vd.events, plan)
         tot[name], det[name] = sum(T.values()), d
         rows.append({"経路": name, "合計": f"{tot[name]:.1f}", **{k: f"{v:.1f}" for k, v in T.items()},
-                     "採用": n["採用"], "ゴースト": n["ゴースト"], "状態戻し": n["状態戻し"], "無効": n["無効"]})
+                     "採用": n["採用"], "ゴースト数": n["ゴースト"], "状態戻し": n["状態戻し"], "無効": n["無効"]})
     say(tbl(rows))
     say(f"  (参考) offline の探索スコア {r.score:.1f}")
-    o, b = tot["GT どおり (oracle)"], tot["offline 最良"]
-    say(f"  oracle - offline = {o - b:+.1f}  → " + ("【モデル誤り】GT どおりの経路の方が低スコア。目的関数が崩壊を好んでいる"
-                                                  if o < b else "【探索誤り】GT どおりの経路の方が高スコア。ビームが見つけられていない"))
+    o, b, rr = tot["GT どおり (oracle)"], tot["offline 最良"], tot["realtime 最終"]
+    say(f"  oracle - offline = {o - b:+.1f} / oracle - realtime = {o - rr:+.1f} / offline - realtime = {b - rr:+.1f}")
+    say("  → oracle が他の経路より低い = モデル誤り (目的関数が誤った経路を好む)")
+    say("  → offline が realtime より低い = offline の探索誤り (beam_delta / beam_width を上げて確認)")
 
     df = pd.DataFrame(det["GT どおり (oracle)"])
     if df.empty:
@@ -1070,3 +1073,82 @@ def diagnose(S: Session, vid=None):
         worst = min(("lm", "e", "t", "g"), key=lambda c: bad[c].mean())
         nm = {"lm": "LM", "e": "列尤度", "t": "間隔", "g": "ゴースト"}[worst]
         say(f"  → 採用が不利なイベントで最も負が大きい項: {nm} (平均 {bad[worst].mean():+.2f})。ここが崩壊の主因の候補")
+
+# ============================================================
+# 打鍵間隔モデルの当てはめ (GT の連続する文字打鍵の間隔。dev 全体で 1 組)
+#   decoder.BeamCore.log_gap と同じ族: Gamma(κ, θ) の m+1 個の和 = Gamma((m+1)κ, θ) + 休止 (指数) + 短間隔
+#   注意: 間隔は GT フレーム (イベントの検出時刻ではない)。検出の揺れ (平均 0.5F) ぶん、実際の分布よりわずかに狭い
+# ============================================================
+def gt_intervals(vd, max_gap=45):
+    """GT の連続する文字打鍵の間隔 [F]。max_gap より長い間隔 (休止・非文字キーをまたぐもの) は除く"""
+    d = np.diff(np.asarray(sorted(vd.gt_frames), float))
+    return d[(d >= 1) & (d <= max_gap)]
+
+
+def fit_gap(intervals, max_gap=45.0):
+    """Gamma + 指数 (休止) の混合を、max_gap で切った分布として最尤推定する。返り値は DecoderConfig のフィールド名"""
+    g = np.asarray(intervals, float)
+
+    def nll(x):
+        kap, th, lam = 1.0 + np.exp(x[0]), np.exp(x[1]), np.exp(x[3])      # κ > 1 に制約
+        eps = 1.0 / (1.0 + np.exp(-x[2]))
+        lg = (kap - 1) * np.log(g) - g / th - kap * np.log(th) - gammaln(kap)
+        ll = np.logaddexp(np.log1p(-eps) + lg, np.log(eps) + np.log(lam) - lam * g)
+        Z = (1 - eps) * gammainc(kap, max_gap / th) + eps * (1 - np.exp(-lam * max_gap))
+        return -(ll.sum() - len(g) * np.log(max(Z, 1e-12)))
+
+    best = None
+    for k0 in (2.0, 4.0, 8.0):
+        x0 = np.array([np.log(k0 - 1.0), np.log(max(g.mean(), 1.0) / k0), -2.0, np.log(0.05)])
+        r = minimize(nll, x0, method="Nelder-Mead", options=dict(maxiter=4000, xatol=1e-4, fatol=1e-6))
+        if best is None or r.fun < best.fun:
+            best = r
+    kap, th = 1.0 + np.exp(best.x[0]), np.exp(best.x[1])
+    return dict(kappa_gap=float(kap), tempo0=float(kap * th),
+                eps_pause=float(1.0 / (1.0 + np.exp(-best.x[2]))), lam_pause=float(np.exp(best.x[3])))
+
+
+def _mean_logdens(S, g, over):
+    """実際のデコーダの log_gap (gap_ref なし = 純粋な密度) で、間隔 1 件あたりの平均対数密度を測る"""
+    cfg = dataclasses.replace(S.cfg, gap_ref=False, **over)
+    core = S.fac.offline(cfg).core
+    core.tempo = cfg.tempo0
+    return float(np.mean([core.log_gap(x, 0) for x in g]))
+
+
+def gap_report(S, vids=None, max_gap=45):
+    """実測の間隔分布と、現在モデルの当てはまりを出す。返り値: dev 全体で当てはめた値"""
+    vids = list(vids or S.dev)
+    ints = {v: gt_intervals(S.vds[v], max_gap) for v in vids}
+    cur = dict(kappa_gap=S.cfg.kappa_gap, tempo0=S.cfg.tempo0, eps_pause=S.cfg.eps_pause, lam_pause=S.cfg.lam_pause)
+    rows = []
+    for v, g in ints.items():
+        qs = np.percentile(g, [10, 25, 50, 75, 90])
+        rows.append({"動画": v, "間隔数": len(g), "平均 F": f"{g.mean():.1f}", "CV": f"{g.std() / g.mean():.2f}",
+                     "p10/25/50/75/90": "/".join(f"{x:.0f}" for x in qs),
+                     "モデル平均 F": f"{S.cfg.tempo0:.1f}", "モデル CV": f"{1 / math.sqrt(S.cfg.kappa_gap):.2f}"})
+    S.say(f"\n■ GT の連続打鍵の間隔 (≦{max_gap}F)。モデル = 現在の DecoderConfig の Gamma 成分 (CV = 1/√κ)")
+    S.say(tbl(rows))
+    fit_all = fit_gap(np.concatenate(list(ints.values())), max_gap)
+    rows = []
+    for name, getp in (("現在の設定", lambda v: cur),
+                       ("他の動画で当てはめ (leave-one-out)",
+                        lambda v: fit_gap(np.concatenate([ints[w] for w in vids if w != v] or [ints[v]]), max_gap)),
+                       ("dev 全体で当てはめ (in-sample)", lambda v: fit_all)):
+        r = {"モデル": name}
+        for v in vids:
+            r[v] = f"{_mean_logdens(S, ints[v], getp(v)):.3f}"
+        rows.append(r)
+    S.say("\n■ 間隔 1 件あたりの平均対数密度 [nats] (大きいほどよく当てはまる。leave-one-out が汎化の目安)")
+    S.say(tbl(rows))
+    S.say("  当てはめ結果: " + ", ".join(f"{k}={v:.3g}" for k, v in fit_all.items()))
+    return fit_all
+
+
+def apply_gap_fit(S, vids=None, max_gap=45, tempo_hi_mult=2.5):
+    """dev の GT 間隔から κ・T̂₀・休止成分を当てはめて S.cfg に反映する (test 動画は使わない)。
+    tempo_hi_mult も 1.6 -> 2.5 に上げる: 1.6 倍を超える間隔をテンポ更新から外すと、遅い打鍵が見えず T̂ が低く偏る"""
+    fit = gap_report(S, vids, max_gap)
+    S.cfg = dataclasses.replace(S.cfg, tempo_hi_mult=tempo_hi_mult, **fit)
+    S.say(f"S.cfg を更新: {fit}, tempo_hi_mult={tempo_hi_mult}")
+    return fit
