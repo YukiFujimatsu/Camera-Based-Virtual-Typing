@@ -33,7 +33,7 @@ import pandas as pd
 import romaji
 from romaji import L2I, LETTERS, B_STATE, KeyAutomaton, SpellTable
 from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, Hyp, NEG, _HI, default_M, load_M
-from kana_lm import KanaLM
+from kana_lm import KanaLM, evaluate_lm
 
 WEAK_EID0 = 100000
 ALL_KINDS = ("ok", "floor", "cooldown", "weak")
@@ -103,21 +103,23 @@ class Session:
 # ============================================================
 # 小道具
 # ============================================================
-def sweep(S: Session, overrides, vids=None, kinds=ALL_KINDS):
-    """DecoderConfig の差分ごとに offline デコードし、出力キー数と S/D/I を表にする。overrides = [(名前, {設定名: 値}), ...]"""
+def sweep(S: Session, overrides, vids=None, kinds=ALL_KINDS, mode="offline"):
+    """DecoderConfig の差分ごとにデコードし、出力キー数と S/D/I を表にする。overrides = [(名前, {設定名: 値}), ...]。mode = 'offline' / 'realtime'"""
     vids = list(vids or S.vids)
     rows = []
     for name, ov in overrides:
         c = dataclasses.replace(S.cfg, **ov)
         scs, nout = [], 0
         for v in vids:
-            d = decode_offline(S.fac, c, select(S.vds[v].events, kinds))
+            evs = select(S.vds[v].events, kinds)
+            d = decode_realtime(S.fac, c, evs) if mode == "realtime" else decode_offline(S.fac, c, evs)
             scs.append(score(S.vds[v], d["key_string"], d["text"], S.fac.A))
             nout += len(d["key_string"])
         p = pooled(scs)
         rows.append({"条件": name, "出力キー数": f"{nout} / GT {p['n']}", "letter CER": f"{p['cer']:.2%}",
                      "S/D/I": f"{p['S']}/{p['D']}/{p['I']}", "かな CER": f"{p['kcer']:.2%}"})
         print(f"  ... {name}: 出力 {nout} / GT {p['n']}, CER {p['cer']:.2%}")
+    S.say(f"\n(mode={mode})")
     S.say(tbl(rows))
 
 def tbl(rows) -> str:
@@ -1152,3 +1154,79 @@ def apply_gap_fit(S, vids=None, max_gap=45, tempo_hi_mult=2.5):
     S.cfg = dataclasses.replace(S.cfg, tempo_hi_mult=tempo_hi_mult, **fit)
     S.say(f"S.cfg を更新: {fit}, tempo_hi_mult={tempo_hi_mult}")
     return fit
+
+# ============================================================
+# 診断: 探索誤り / LM のドメイン / 打鍵間隔のモーラ内位置
+# ============================================================
+def search_check(S: Session, vid=None, widths=((24, 12.0), (48, 24.0), (96, 40.0))):
+    """ビーム幅と窓を広げたとき、offline の経路スコア (同じ式で再採点) がどこまで上がるか。oracle / realtime と並べる"""
+    vid = vid or S.dev[0]
+    vd = S.vds[vid]
+    eids = {e.eid for e in vd.events}
+    core0 = S.fac.offline(S.cfg).core
+
+    def total(core, plan):
+        return sum(replay(core, vd.events, plan)[0].values())
+
+    n = max(len(vd.gt_keys), 1)
+    rt = decode_realtime(S.fac, S.cfg, vd.events)
+    rows = [{"経路": "realtime 最終", "出力キー数": len(rt["key_string"]),
+             "CER": f"{edit_dist(vd.gt_keys, rt['key_string']) / n:.1%}",
+             "再採点スコア": f"{total(core0, plan_from_keys(rt['keys'])):.1f}", "秒": "-"},
+            {"経路": "GT どおり (oracle)", "出力キー数": len(vd.gt_keys), "CER": "0.0%",
+             "再採点スコア": f"{total(core0, plan_oracle(vd, eids)):.1f}", "秒": "-"}]
+    for bw, bd in widths:
+        c = dataclasses.replace(S.cfg, beam_width=bw, beam_delta=bd, ghost_delta=bd / 2)
+        dec = S.fac.offline(c)
+        t0 = time.perf_counter()
+        r = dec.decode(vd.events)
+        sec = time.perf_counter() - t0
+        rows.append({"経路": f"offline 幅 {bw} / 窓 {bd:g}", "出力キー数": len(r.key_string),
+                     "CER": f"{edit_dist(vd.gt_keys, r.key_string) / n:.1%}",
+                     "再採点スコア": f"{total(dec.core, plan_from_keys(r.keys)):.1f}", "秒": f"{sec:.1f}"})
+        print(f"  ... 幅 {bw}: {sec:.1f}s")
+    S.say(f"\n■ 探索の確認 動画 {vid} (再採点スコアは高いほど良い。幅を広げて realtime の値に届けば探索誤り)")
+    S.say(tbl(rows))
+
+
+def gt_lm_nll(S: Session):
+    """打鍵した文章 (GT を寛容パースしたかな) の LM 上の NLL。build_lm.ipynb セル 6 の開発セットの値と比べる。
+    チャンクは文ではなく無打鍵区間で切っているので、EOS の分だけ少し悲観側に出る"""
+    rows = []
+    for v in S.vids:
+        seqs, skipped = [], 0
+        for ch in S.vds[v].gt_chunks:
+            toks = romaji.kana_to_tokens(lenient_kana(S.fac.A, [ch]))
+            if toks:
+                seqs.append(romaji.tokens_to_ids(toks))
+            else:
+                skipped += 1
+        if not seqs:
+            continue
+        nll, nll_u = evaluate_lm(S.lm, seqs)
+        rows.append({"動画": v, "チャンク": f"{len(seqs)} (読めず {skipped})", "モーラ": sum(len(s) for s in seqs),
+                     "NLL/トークン": f"{nll:.2f}", "困惑度": f"{math.exp(nll):.1f}",
+                     "unigram 困惑度": f"{math.exp(nll_u):.1f}"})
+    S.say("\n■ 打鍵した文章の LM 困惑度 (GT には誤打鍵も含まれる)")
+    S.say(tbl(rows))
+
+
+def gap_by_position(S: Session, vids=None):
+    """GT の打鍵間隔を、モーラの先頭キー / 途中のキーで分けて統計する (チャンク内の間隔のみ)"""
+    A, rows = S.fac.A, []
+    for v in (vids or S.dev):
+        vd = S.vds[v]
+        grp, n0 = defaultdict(list), 0
+        for ch in vd.gt_chunks:
+            spans = A.parse_spans(ch)
+            starts = {sp[1] for sp in spans} if spans else set(range(len(ch)))
+            for k in range(1, len(ch)):
+                lab = "モーラ先頭のキー" if k in starts else "モーラ途中のキー"
+                grp[lab].append(vd.gt_frames[n0 + k] - vd.gt_frames[n0 + k - 1])
+            n0 += len(ch)
+        for lab, g in grp.items():
+            g = np.asarray(g, float)
+            rows.append({"動画": v, "区分": lab, "n": len(g), "平均 F": f"{g.mean():.1f}", "中央値": f"{np.median(g):.0f}",
+                         "p90": f"{np.percentile(g, 90):.0f}", "CV": f"{g.std() / g.mean():.2f}"})
+    S.say("\n■ 打鍵間隔 (チャンク内の連続する文字打鍵) のモーラ内位置による違い")
+    S.say(tbl(rows))
