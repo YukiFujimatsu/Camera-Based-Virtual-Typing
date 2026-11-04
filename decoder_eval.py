@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 import romaji
-from romaji import L2I, LETTERS, B_STATE, KeyAutomaton, SpellTable
+from romaji import L2I, LETTERS, B_STATE, S_B, KeyAutomaton, SpellTable
 from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, Hyp, NEG, _HI, default_M, load_M
 from kana_lm import KanaLM, evaluate_lm
 
@@ -956,40 +956,49 @@ def _take(core, st, cx, key):
     return None
 
 
-def replay(core, events, plan):
-    """plan = {eid: (ゴーストのキー列, 採用キー)}。plan に無いイベントはスキップ。探索 (BeamCore.step) と同じ式で項別に採点する。
-    綴りとして遷移が無ければ状態を B に戻して再試行し、それでも無ければ罰 10 nats。テンポは tempo0 固定"""
-    cfg = core.cfg
-    core.tempo = cfg.tempo0
-    st, cx, th = B_STATE, core.lm.start_ctx, [NEG, NEG]
-    T = {"存在": 0.0, "LM": 0.0, "列尤度": 0.0, "間隔": 0.0, "ゴースト": 0.0, "無効罰": 0.0}
-    cnt = {"採用": 0, "ゴースト": 0, "状態戻し": 0, "無効": 0}
-    det = []
-    for ev in sorted(events, key=lambda e: (e.t, e.eid)):
+class PathTracker:
+    """1 本の経路 (plan = {eid: (ゴーストのキー列, 採用キー)}) を、BeamCore.step と同じ式で 1 イベントずつ採点する。
+    plan に無いイベントはスキップ。綴りとして遷移が無ければ状態を B に戻して再試行し、それでも無ければ罰 10 nats。
+    テンポは tempo0 固定 (tempo_alpha=0 の設定と一致)"""
+
+    def __init__(self, core, plan):
+        self.core, self.plan, self.cfg = core, plan, core.cfg
+        core.tempo = self.cfg.tempo0
+        self.st, self.cx, self.th = B_STATE, core.lm.start_ctx, [NEG, NEG]
+        self.T = {"存在": 0.0, "LM": 0.0, "列尤度": 0.0, "間隔": 0.0, "ゴースト": 0.0, "無効罰": 0.0}
+        self.cnt = {"採用": 0, "ゴースト": 0, "状態戻し": 0, "無効": 0}
+        self.det = []
+
+    def key(self):
+        return (self.st, self.cx, tuple(self.th))
+
+    def total(self):
+        return sum(self.T.values())
+
+    def advance(self, ev):
+        core, cfg, T, cnt = self.core, self.cfg, self.T, self.cnt
         pi = min(max(float(ev.pi), cfg.pi_min), cfg.pi_max)
-        if ev.eid not in plan:
+        if ev.eid not in self.plan:
             T["存在"] += cfg.w_x * math.log(1.0 - pi)
-            continue
-        ghosts, key = plan[ev.eid]
+            return
+        ghosts, key = self.plan[ev.eid]
         d = dict(eid=ev.eid, kind=ev.kind, key=key, x=cfg.w_x * (math.log(pi) - math.log(1.0 - pi)),
                  lm=0.0, e=0.0, t=0.0, g=0.0, col_ok=bool(core.M[L2I[key], int(np.argmax(ev.q))] > 0))
         T["存在"] += cfg.w_x * math.log(pi)
-        tl = max(th)
-        if tl > NEG // 2:
-            d["t"] = cfg.w_t * core.log_gap(ev.t - tl, len(ghosts))
-            T["間隔"] += d["t"]
+        tl = max(self.th)
+        types = [self.st[0] == S_B]
         lE = core.logE(ev)
         for ch, is_ghost in [(g, True) for g in ghosts] + [(key, False)]:
-            r = _take(core, st, cx, ch)
-            if r is None and st != B_STATE:
-                st = B_STATE
+            r = _take(core, self.st, self.cx, ch)
+            if r is None and self.st != B_STATE:
+                self.st = B_STATE
                 cnt["状態戻し"] += 1
-                r = _take(core, st, cx, ch)
+                r = _take(core, self.st, self.cx, ch)
             if r is None:
                 T["無効罰"] -= 10.0
                 cnt["無効"] += 1
                 continue
-            st, cx, lp, ki = r
+            self.st, self.cx, lp, ki = r
             d["lm"] += cfg.w_l * lp
             T["LM"] += cfg.w_l * lp
             if is_ghost:
@@ -997,15 +1006,25 @@ def replay(core, events, plan):
                 d["g"] += gg
                 T["ゴースト"] += gg
                 cnt["ゴースト"] += 1
+                types.append(self.st[0] == S_B)
             else:
                 ee = cfg.w_e * lE[ki]
                 d["e"] += ee
                 T["列尤度"] += ee
                 cnt["採用"] += 1
-        th[_HI[ev.hand]] = ev.t
-        det.append(d)
-    T["終端"] = core.finish(Hyp(0.0, st, cx, tuple(th), None))[0]
-    return T, cnt, det
+        if tl > NEG // 2:
+            d["t"] = cfg.w_t * core.log_gap(ev.t - tl, tuple(types))
+            T["間隔"] += d["t"]
+        self.th[_HI[ev.hand]] = ev.t
+        self.det.append(d)
+
+
+def replay(core, events, plan):
+    pt = PathTracker(core, plan)
+    for ev in sorted(events, key=lambda e: (e.t, e.eid)):
+        pt.advance(ev)
+    pt.T["終端"] = core.finish(Hyp(0.0, pt.st, pt.cx, tuple(pt.th), None))[0]
+    return pt.T, pt.cnt, pt.det
 
 
 def plan_from_keys(keys):
@@ -1111,11 +1130,11 @@ def fit_gap(intervals, max_gap=45.0):
 
 
 def _mean_logdens(S, g, over):
-    """実際のデコーダの log_gap (gap_ref なし = 純粋な密度) で、間隔 1 件あたりの平均対数密度を測る"""
-    cfg = dataclasses.replace(S.cfg, gap_ref=False, **over)
+    """単一 Gamma モデル (gap_typed=False) の、間隔 1 件あたりの平均対数密度 (gap_ref なし = 純粋な密度)"""
+    cfg = dataclasses.replace(S.cfg, gap_ref=False, gap_typed=False, **over)
     core = S.fac.offline(cfg).core
     core.tempo = cfg.tempo0
-    return float(np.mean([core.log_gap(x, 0) for x in g]))
+    return float(np.mean([core.log_gap(x, (True,)) for x in g]))
 
 
 def gap_report(S, vids=None, max_gap=45):
@@ -1230,3 +1249,132 @@ def gap_by_position(S: Session, vids=None):
                          "p90": f"{np.percentile(g, 90):.0f}", "CV": f"{g.std() / g.mean():.2f}"})
     S.say("\n■ 打鍵間隔 (チャンク内の連続する文字打鍵) のモーラ内位置による違い")
     S.say(tbl(rows))
+
+# ============================================================
+# 種別別の打鍵間隔 (decoder が見る状態と同じ定義: 直前のキーでモーラが完結したか)
+# ============================================================
+def gt_intervals_typed(S, vids=None, max_gap=45):
+    """GT の連続する文字打鍵の間隔 [F] を {'start': モーラ先頭のキー, 'cont': モーラ途中のキー} に分ける。
+    直前のキーが mora 完結 (促音の 1 つ目・素の n は除く) なら start"""
+    A, out = S.fac.A, {"start": [], "cont": []}
+    for v in (vids or S.dev):
+        vd, n0 = S.vds[v], 0
+        for ch in vd.gt_chunks:
+            spans = A.parse_spans(ch)
+            if spans:
+                done = {j - 1 for tok, i, j, sp in spans
+                        if tok != romaji.SOKUON_ID and not (tok == romaji.HATSUON_ID and sp in ("n", "n$"))}
+                for k in range(1, len(ch)):
+                    d = vd.gt_frames[n0 + k] - vd.gt_frames[n0 + k - 1]
+                    if 1 <= d <= max_gap:
+                        out["start" if (k - 1) in done else "cont"].append(float(d))
+            n0 += len(ch)
+    return out
+
+
+def fit_gap_typed(S, vids=None, max_gap=45):
+    """種別ごとに Gamma + 休止を当てはめる。返り値: (DecoderConfig に渡す dict, 間隔)。tempo0 は全間隔の平均 (gap_ref の基準)"""
+    ints = gt_intervals_typed(S, vids, max_gap)
+    allg = np.concatenate([np.asarray(x, float) for x in ints.values()])
+    out = {"gap_typed": True, "tempo0": float(allg.mean())}
+    for tag, key in (("s", "start"), ("c", "cont")):
+        f = fit_gap(ints[key], max_gap)
+        out.update({f"kappa_{tag}": f["kappa_gap"], f"mean_{tag}": f["tempo0"],
+                    f"eps_{tag}": f["eps_pause"], f"lam_{tag}": f["lam_pause"]})
+    return out, ints
+
+
+def _mean_logdens_typed(S, ints, over):
+    cfg = dataclasses.replace(S.cfg, **{**over, "gap_ref": False, "gap_typed": True, "tempo_alpha": 0.0})
+    core = S.fac.offline(cfg).core
+    core.tempo = cfg.tempo0
+    return float(np.mean([core.log_gap(x, (tag == "start",)) for tag, g in ints.items() for x in g]))
+
+
+def apply_gap_fit_typed(S, vids=None, max_gap=45):
+    """dev の GT 間隔から種別別の間隔モデルを当てはめて S.cfg に反映する (test 動画は使わない)。
+    apply_gap_fit (単一 Gamma) の後継。両方を続けて実行しないこと"""
+    vids = list(vids or S.dev)
+    per = {v: gt_intervals_typed(S, [v], max_gap) for v in vids}
+    rows = []
+    for v in vids:
+        for tag, lab in (("start", "モーラ先頭のキー"), ("cont", "モーラ途中のキー")):
+            g = np.asarray(per[v][tag], float)
+            rows.append({"動画": v, "区分": lab, "n": len(g), "平均 F": f"{g.mean():.1f}", "CV": f"{g.std() / g.mean():.2f}",
+                         "p10/50/90": "/".join(f"{x:.0f}" for x in np.percentile(g, [10, 50, 90]))})
+    S.say(f"\n■ GT の連続打鍵の間隔 (≦{max_gap}F) を、decoder が見る状態の定義で分けたもの")
+    S.say(tbl(rows))
+    fit_all, _ = fit_gap_typed(S, vids, max_gap)
+    pool = lambda v: np.concatenate([np.asarray(x, float) for x in per[v].values()])
+    single = fit_gap(np.concatenate([pool(v) for v in vids]), max_gap)
+    single_over = dict(kappa_gap=single["kappa_gap"], tempo0=single["tempo0"],
+                       eps_pause=single["eps_pause"], lam_pause=single["lam_pause"])
+    rows = []
+    for name, kind in (("単一 Gamma (in-sample)", "single"), ("種別別 (leave-one-out)", "loo"), ("種別別 (in-sample)", "all")):
+        r = {"モデル": name}
+        for v in vids:
+            if kind == "single":
+                val = _mean_logdens(S, pool(v), single_over)
+            else:
+                fit = fit_all if kind == "all" else fit_gap_typed(S, [w for w in vids if w != v] or [v], max_gap)[0]
+                val = _mean_logdens_typed(S, per[v], fit)
+            r[v] = f"{val:.3f}"
+        rows.append(r)
+    S.say("\n■ 間隔 1 件あたりの平均対数密度 [nats] (大きいほどよく当てはまる。leave-one-out が汎化の目安)")
+    S.say(tbl(rows))
+    S.say("  当てはめ結果: " + ", ".join(f"{k}={v if isinstance(v, bool) else round(v, 3)}" for k, v in fit_all.items()))
+    S.cfg = dataclasses.replace(S.cfg, **{**fit_all, "tempo_alpha": 0.0})
+    return fit_all
+
+# ============================================================
+# 診断: realtime の最終経路が offline のビームから落ちる最初の位置
+# ============================================================
+def trace_path(S: Session, vid=None, width=None, delta=None):
+    """realtime が最終的に出した経路を offline のビームへ 1 イベントずつ通し、ビームから最初に落ちる位置と理由の手がかりを出す"""
+    vid = vid or S.dev[0]
+    vd, cfg = S.vds[vid], S.cfg
+    if width or delta:
+        d = delta or cfg.beam_delta
+        cfg = dataclasses.replace(cfg, beam_width=width or cfg.beam_width, beam_delta=d, ghost_delta=d / 2)
+    core = S.fac.offline(cfg).core
+    plan = plan_from_keys(decode_realtime(S.fac, cfg, vd.events)["keys"])
+    pt = PathTracker(core, plan)
+    beam, first, n_in, worst = [core.init_hyp()], None, 0, 0.0
+    evs = sorted(vd.events, key=lambda e: (e.t, e.eid))
+    for pos, ev in enumerate(evs):
+        th_prev = tuple(pt.th)
+        beam = core.step(beam, ev, pos)
+        pt.advance(ev)
+        sc, key = pt.total(), pt.key()
+        hit = next((h for h in beam if h.key() == key), None)
+        if hit is not None:
+            n_in += 1
+            worst = min(worst, hit.score - sc)
+            continue
+        if first is not None:
+            continue
+        best, adopted = beam[0].score, ev.eid in plan
+        if sc < beam[-1].score and len(beam) >= cfg.beam_width:
+            why = "ビーム幅で押し出された"
+        elif sc < best - cfg.beam_delta:
+            why = "窓 (beam_delta) の外"
+        else:
+            why = "スコア上は残れるのに生成されていない (hard_gap / 文字の足切り / ゴースト条件などの規則による除外)"
+        first = {"位置": pos, "イベント": f"{ev.kind} eid={ev.eid} t={ev.t}", "経路が採用": adopted,
+                 "ゴースト数": len(plan[ev.eid][0]) if adopted else 0,
+                 "経路の累積スコア": round(sc, 1), "ビーム最良": round(best, 1), "ビーム最下位": round(beam[-1].score, 1),
+                 "ビーム内の仮説数": len(beam), "経路 - 最良": round(sc - best, 1),
+                 "同じ手の直前採用からの間隔 F": ev.t - th_prev[_HI[ev.hand]] if th_prev[_HI[ev.hand]] > NEG // 2 else None}
+        if adopted:
+            lE = core.logE(ev)
+            first["列尤度の不足 (最大 - 採用キー)"] = round(max(lE) - lE[L2I[plan[ev.eid][1]]], 2)
+        first["落ちた理由 (推定)"] = why
+    S.say(f"\n■ realtime の最終経路を offline ビーム (幅 {cfg.beam_width} / 窓 {cfg.beam_delta:g}) に通す  動画 {vid}")
+    S.say(f"  経路がビーム内にいたイベント {n_in} / {len(evs)}")
+    if first is None:
+        S.say("  → 経路は最後までビームに残った (この条件の offline は realtime の経路を見つけられる)")
+    else:
+        S.say(tbl([{"項目": k, "値": v} for k, v in first.items()]))
+    if worst < -0.5:
+        S.say(f"  ※ ビームが記録した同一状態のスコアが経路より {-worst:.1f} 低い箇所がある: 一度落ちた経路が別の道で合流した、"
+              "または採点式のずれ。報告してください")

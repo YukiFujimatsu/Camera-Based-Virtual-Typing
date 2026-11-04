@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 import romaji
-from romaji import B_STATE, L2I, KeyAutomaton
+from romaji import B_STATE, L2I, S_B, KeyAutomaton
 
 N_COLS = 10
 NEG = -10 ** 9
@@ -105,13 +105,23 @@ class DecoderConfig:
     # --- 打鍵間隔 ---
     kappa_gap: float = 9.0
     tempo0: float = 5.5
-    tempo_alpha: float = 0.1
+    tempo_alpha: float = 0.0
     tempo_lo: float = 3.0
     tempo_hi_mult: float = 1.6
     eps_pause: float = 0.03
     lam_pause: float = 0.04
     eps_burst: float = 0.02     # 両手がほぼ同時の打鍵 (g が 0〜burst_len) 用の一様成分
     burst_len: float = 4.0
+    # --- 種別別の打鍵間隔 (gap_typed=True のとき)。種別 = 直前のキーでモーラが完結したか ---
+    gap_typed: bool = True
+    kappa_s: float = 3.0        # 『モーラ先頭のキー』 (直前でモーラ完結): Gamma 形状 / 平均 [F] / 休止成分の質量 / 減衰率
+    mean_s: float = 9.5
+    eps_s: float = 0.10
+    lam_s: float = 0.05
+    kappa_c: float = 5.0        # 『モーラ途中のキー』
+    mean_c: float = 5.3
+    eps_c: float = 0.03
+    lam_c: float = 0.08
     # --- 表示・確定 ---
     tau_show: float = 0.85
     wait_max: int = 4
@@ -319,20 +329,39 @@ class BeamCore:
             self._xc[key] = v
         return v
 
-    def log_gap(self, g, m) -> float:
-        """採用間隔 g [F] の対数密度。間に m 個の欠落打鍵がある場合"""
+    def log_gap(self, g, types) -> float:
+        """採用間隔 g [F] の対数密度。types = 区間ごとの種別 (True=モーラ先頭 / False=途中) のタプル。
+        len(types) = 間に挟む欠落打鍵の数 + 1。複数区間の和は Gamma の和 (平均・分散を合わせた Gamma で近似)"""
         cfg = self.cfg
-        theta = self.tempo / cfg.kappa_gap
-        shape = (m + 1) * cfg.kappa_gap
         gg = max(float(g), 0.5)
+        n = len(types)
+        if cfg.gap_typed:
+            sp = self.tempo / cfg.tempo0
+            mu = var = eps = lam = 0.0
+            for is_start in types:
+                if is_start:
+                    k, mean, e, l = cfg.kappa_s, cfg.mean_s, cfg.eps_s, cfg.lam_s
+                else:
+                    k, mean, e, l = cfg.kappa_c, cfg.mean_c, cfg.eps_c, cfg.lam_c
+                mean *= sp
+                mu += mean
+                var += mean * mean / k
+                eps += e
+                lam += l
+            shape, theta = mu * mu / var, var / mu
+            eps, lam = min(eps, 0.9), lam / n
+        else:
+            theta = self.tempo / cfg.kappa_gap
+            shape = n * cfg.kappa_gap
+            eps, lam = cfg.eps_pause, cfg.lam_pause
         lg = (shape - 1.0) * math.log(gg) - gg / theta - shape * math.log(theta) - math.lgamma(shape)
-        terms = [math.log(max(1.0 - cfg.eps_pause - cfg.eps_burst, 1e-6)) + lg,
-                 math.log(cfg.eps_pause) + math.log(cfg.lam_pause) - cfg.lam_pause * gg]
-        if m == 0 and gg <= cfg.burst_len:
+        terms = [math.log(max(1.0 - eps - cfg.eps_burst, 1e-6)) + lg,
+                 math.log(max(eps, 1e-6)) + math.log(lam) - lam * gg]
+        if n == 1 and gg <= cfg.burst_len:
             terms.append(math.log(cfg.eps_burst) - math.log(cfg.burst_len))
         mx = max(terms)
         lse = mx + math.log(sum(math.exp(x - mx) for x in terms))
-        return lse + math.log(self.tempo) if cfg.gap_ref else lse       # 旧: return mx + math.log(...)
+        return lse + math.log(self.tempo) if cfg.gap_ref else lse
 
     def observe_interval(self, d):
         cfg = self.cfg
@@ -394,14 +423,15 @@ class BeamCore:
                         del nxt[cfg.ghost_keep:]
                     by_m.append(nxt)
             for m, prefs in enumerate(by_m):
-                if g is None:
-                    tm = 0.0
-                else:
-                    tm = gap_cache.get((g, m))
-                    if tm is None:
-                        tm = gap_cache[(g, m)] = wt * self.log_gap(g, m)
-                base = tm + l_take
                 for sc, st, cx, gl in prefs:
+                    if g is None:
+                        tm = 0.0
+                    else:
+                        types = (h.state[0] == S_B,) + tuple(x[1][0] == S_B for x in gl)
+                        tm = gap_cache.get((g, types))
+                        if tm is None:
+                            tm = gap_cache[(g, types)] = wt * self.log_gap(g, types)
+                    base = tm + l_take
                     for key, ki, st2, em, cx2, lp in self.expand(st, cx):
                         le = lE[ki]
                         if le < thr:
