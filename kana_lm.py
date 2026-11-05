@@ -420,3 +420,49 @@ def corpus_stats(seqs, topn=12):
     return dict(n_sent=len(seqs), n_tok=n_tok, mean_len=float(lens.mean()), p5=float(np.percentile(lens, 5)),
                 p95=float(np.percentile(lens, 95)),
                 top=[(t, round(c / max(n_tok, 1), 4)) for t, c in cnt.most_common(topn)])
+
+class MixLM:
+    """複数の KanaLM の確率を重み付き平均する (ドメイン適応: 汎用 LM + 打鍵ドメインの小さな LM)。KanaLM と同じ読み取り API。
+    文脈は次数が最大の LM に合わせて切る (次数の小さい LM は自分で末尾を使う)"""
+
+    def __init__(self, lms, weights, cache_size=100000):
+        w = np.asarray(weights, dtype=float)
+        self.lms, self.w = list(lms), w / w.sum()
+        self.big = max(self.lms, key=lambda m: m.N)
+        self.N, self.V, self.start_ctx = self.big.N, self.big.V, self.big.start_ctx
+        self.uni = sum(wi * m.uni for wi, m in zip(self.w, self.lms))
+        self.meta = {"mix_weights": [float(x) for x in self.w]}
+        self._c_row, self._c_str = OrderedDict(), OrderedDict()
+        self._cache_size = cache_size
+
+    def norm_ctx(self, ctx):
+        return self.big.norm_ctx(ctx)
+
+    def append(self, ctx, tok):
+        return self.norm_ctx(tuple(ctx) + (tok,))
+
+    def clear_cache(self):
+        self._c_row.clear()
+        self._c_str.clear()
+        for m in self.lms:
+            m.clear_cache()
+
+    def _get(self, cache, ctx, name):
+        key = self.norm_ctx(ctx)
+        v = cache.get(key)
+        if v is not None:
+            cache.move_to_end(key)
+            return v
+        v = sum(wi * getattr(m, name)(key) for wi, m in zip(self.w, self.lms))
+        v = v / v.sum()
+        v.setflags(write=False)
+        cache[key] = v
+        if len(cache) > self._cache_size:
+            cache.popitem(last=False)
+        return v
+
+    def row(self, ctx):
+        return self._get(self._c_row, ctx, "row")
+
+    def row_stream(self, ctx):
+        return self._get(self._c_str, ctx, "row_stream")

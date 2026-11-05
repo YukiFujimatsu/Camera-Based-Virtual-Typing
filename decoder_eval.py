@@ -1382,62 +1382,88 @@ def trace_path(S: Session, vid=None, width=None, delta=None):
 _VOWELS = set("aiueo")
 
 
-def error_breakdown(S: Session, vids=None, over=None, mode="realtime", kinds=ALL_KINDS):
-    """最終出力の置換 (S)・脱落 (D)・挿入 (I) を原因別に数える。上流 (候補なし・列違い) と デコーダ側 (候補はあるのに選べない) の切り分け用"""
+_KIND_PRI = {"ok": 0, "weak": 1, "cooldown": 2, "floor": 3}
+_S_LAB = {(True, True): "イベント列は正しく、出力も同じ列内 = 行の取り違え (LM の選択)",
+          (True, False): "イベント列は正しいのに、別の列のキーを出力 = LM が観測に逆らった",
+          (False, True): "イベント列が正解と違い、出力はそれに従った = 上流の列誤り",
+          (False, False): "イベント列も出力も正解と違う = 併合ずれ、または上流の誤り + LM"}
+
+
+def error_breakdown(S: Session, vids=None, over=None, mode="realtime", kinds=ALL_KINDS, fac=None):
+    """最終出力の置換 (S)・脱落 (D)・挿入 (I) を原因別に数える。fac を渡すとその Factory (別の LM など) で測る"""
+    fac = fac or S.fac
     cfg = dataclasses.replace(S.cfg, **(over or {}))
-    M, A = S.fac.M, S.fac.A
+    M, A = fac.M, fac.A
     cols = lambda k: set(np.flatnonzero(M[L2I[k]] > 0).tolist())
-    c_rel, c_cls, c_pair, c_src, c_del, c_ins = (Counter() for _ in range(6))
+    c_s, c_pair, c_del, c_ins = Counter(), Counter(), Counter(), Counter()
+    adopt, hit = Counter(), Counter()
     n_gt = n_match = 0
     for v in (vids or S.vids):
         vd = S.vds[v]
         evs = sorted(select(vd.events, kinds), key=lambda e: (e.t, e.eid))
-        d = decode_realtime(S.fac, cfg, evs) if mode == "realtime" else decode_offline(S.fac, cfg, evs)
+        d = decode_realtime(fac, cfg, evs) if mode == "realtime" else decode_offline(fac, cfg, evs)
         sc = score(vd, d["key_string"], d["text"], A)
-        kind_of = {e.eid: e.kind for e in vd.events}
+        by_eid = {e.eid: e for e in evs}
         ts = np.array([e.t for e in evs])
         top = [int(np.argmax(e.q)) for e in evs]
+        used = {k.eid for k in d["keys"] if not k.ghost}
         gtf = np.asarray(vd.gt_frames)
         n_gt += len(vd.gt_keys)
         for op, gi, hj in sc["ops"]:
+            hk = d["keys"][hj] if hj >= 0 else None
+            if hk is not None:
+                kd = "ghost" if hk.ghost else by_eid[hk.eid].kind
+                adopt[kd] += 1
+                hit[kd] += (op == "M")
             if op == "M":
                 n_match += 1
             elif op == "S":
-                g, h = vd.gt_keys[gi], d["keys"][hj]
-                cg, ch = cols(g), cols(h.key)
-                rel = "同じ列 (行の取り違え)" if cg & ch else (
-                    "隣の列" if any(abs(a - b) == 1 for a in cg for b in ch) else "離れた列")
-                c_rel[rel] += 1
-                c_cls[("母音" if g in _VOWELS else "子音") + " → " + ("母音" if h.key in _VOWELS else "子音")] += 1
-                c_pair[f"{g}→{h.key}"] += 1
-                c_src["ghost" if h.ghost else kind_of.get(h.eid, "?")] += 1
+                g = vd.gt_keys[gi]
+                c_pair[f"{g}→{hk.key}"] += 1
+                if hk.ghost:
+                    c_s["ghost が出したキー (観測なし)"] += 1
+                else:
+                    c1 = int(np.argmax(by_eid[hk.eid].q))
+                    c_s[_S_LAB[(c1 in cols(g), c1 in cols(hk.key))]] += 1
             elif op == "D":
                 g, f = vd.gt_keys[gi], vd.gt_frames[gi]
-                lo, hi = int(np.searchsorted(ts, f - 3, "left")), int(np.searchsorted(ts, f + 3, "right"))
+                lo = int(np.searchsorted(ts, f - 3, "left"))
+                hi = int(np.searchsorted(ts, f + 3, "right"))
+                match = [i for i in range(lo, hi) if top[i] in cols(g)]
                 if hi <= lo:
                     c_del["±3F に候補なし (上流の見逃し)"] += 1
-                elif any(top[i] in cols(g) for i in range(lo, hi)):
-                    c_del["列の合う候補あり (デコーダが採用せず)"] += 1
+                elif not match:
+                    c_del["候補はあるが Top-1 列が違う (上流の列誤り)"] += 1
                 else:
-                    c_del["候補はあるが列が違う (上流の列誤り)"] += 1
-            else:                                              # I
-                h = d["keys"][hj]
-                near = len(gtf) > 0 and int(np.min(np.abs(gtf - h.t))) <= 3
-                src = "ghost" if h.ghost else kind_of.get(h.eid, "?")
-                c_ins[src + (" / GT 打鍵の近く" if near else " / GT から離れている")] += 1
+                    kd = min((evs[i].kind for i in match), key=lambda k: _KIND_PRI[k])
+                    st = "他のキーとして採用済み (置換と併合)" if any(evs[i].eid in used for i in match) else "未採用"
+                    c_del[f"列の合う候補あり / 種別 {kd} / {st}"] += 1
+            else:
+                near = len(gtf) > 0 and int(np.min(np.abs(gtf - hk.t))) <= 3
+                src = "ghost" if hk.ghost else by_eid[hk.eid].kind
+                c_ins[f"{src} / " + ("GT 打鍵の近く (二重検出・併合ずれ)" if near else "GT から離れている")] += 1
 
     def tb(c, head):
         rows = [{head: k, "件数": n, "GT 比": f"{100 * n / max(n_gt, 1):.1f}%"} for k, n in c.most_common()]
         return tbl(rows) if rows else "(なし)"
 
     S.say(f"\n■ 誤りの内訳 mode={mode} プール={tuple(kinds)} 設定差分={over or '-'}   GT {n_gt} 件 / 一致 {n_match} 件")
-    S.say("【置換 S: 正解キーと出力キーの列の関係】\n" + tb(c_rel, "関係"))
-    S.say("\n【置換 S: 母音/子音】\n" + tb(c_cls, "正解 → 出力"))
-    S.say("\n【置換 S: 多い組 (正解→出力) 上位 12】\n" + tb(Counter(dict(c_pair.most_common(12))), "組"))
-    S.say("\n【置換 S: 出力キーの由来】\n" + tb(c_src, "由来"))
+    S.say("【置換 S: イベントの Top-1 列を基準にした切り分け】\n" + tb(c_s, "区分"))
+    S.say("\n【置換 S: 多い組 (正解→出力) 上位 10】\n" + tb(Counter(dict(c_pair.most_common(10))), "組"))
+    S.say("\n【採用の種別ごとの適合率】\n" + tbl([{"種別": k, "採用": adopt[k], "文字一致": hit[k], "適合率": f"{hit[k] / adopt[k]:.0%}"}
+                                         for k in ("ok", "weak", "cooldown", "floor", "ghost") if adopt[k]]))
     S.say("\n【脱落 D】\n" + tb(c_del, "原因"))
     S.say("\n【挿入 I】\n" + tb(c_ins, "由来 / 位置"))
 
+def oracle_lm(S: Session, N=5, vids=None):
+    """【診断専用】打鍵した文章 (GT の寛容パース) だけを覚えた LM"""
+    seqs = []
+    for v in (vids or S.dev):
+        for ch in S.vds[v].gt_chunks:
+            toks = romaji.kana_to_tokens(lenient_kana(S.fac.A, [ch]))
+            if toks:
+                seqs.append(romaji.tokens_to_ids(toks))
+    return build_model(seqs, N, [1] * N, verbose=False)
 
 def lm_oracle_check(S: Session, orders=(3, 5), over=None, vids=None):
     """【診断専用・評価値として報告しない】LM に打鍵した文章そのものを覚えさせた場合の CER。
