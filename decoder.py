@@ -88,7 +88,7 @@ class DecoderConfig:
     incomplete_penalty: float = 6.0  # 終端でモーラが途中の仮説への罰
     cache_size: int = 50000
     # --- 欠落 (ゴースト) ---
-    m_max: int = 2
+    m_max: int = 0
     k_ghost: int = 4            # ゴーストに使う文字数 (LM 上位)
     ghost_min_gap: float = 8.0  # m 個のゴーストを許す最小間隔 = max(ghost_min_gap, ghost_gap_per*(m+1))
     ghost_gap_per: float = 4.0
@@ -113,7 +113,11 @@ class DecoderConfig:
     eps_burst: float = 0.02     # 両手がほぼ同時の打鍵 (g が 0〜burst_len) 用の一様成分
     burst_len: float = 4.0
     # --- 種別別の打鍵間隔 (gap_typed=True のとき)。種別 = 直前のキーでモーラが完結したか ---
-    gap_typed: bool = True
+    gap_typed: bool = False     # 旧 True。CER に差がなく、leave-one-out が不安定
+    kappa_gap: float = 7.65
+    tempo0: float = 6.05
+    eps_pause: float = 0.232
+    lam_pause: float = 0.0475
     kappa_s: float = 3.0        # 『モーラ先頭のキー』 (直前でモーラ完結): Gamma 形状 / 平均 [F] / 休止成分の質量 / 減衰率
     mean_s: float = 9.5
     eps_s: float = 0.10

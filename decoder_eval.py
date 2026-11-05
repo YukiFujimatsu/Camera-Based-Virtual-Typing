@@ -33,7 +33,7 @@ import pandas as pd
 import romaji
 from romaji import L2I, LETTERS, B_STATE, S_B, KeyAutomaton, SpellTable
 from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, Hyp, NEG, _HI, default_M, load_M
-from kana_lm import KanaLM, evaluate_lm
+from kana_lm import KanaLM, evaluate_lm, build_model
 
 WEAK_EID0 = 100000
 ALL_KINDS = ("ok", "floor", "cooldown", "weak")
@@ -1378,3 +1378,91 @@ def trace_path(S: Session, vid=None, width=None, delta=None):
     if worst < -0.5:
         S.say(f"  ※ ビームが記録した同一状態のスコアが経路より {-worst:.1f} 低い箇所がある: 一度落ちた経路が別の道で合流した、"
               "または採点式のずれ。報告してください")
+
+_VOWELS = set("aiueo")
+
+
+def error_breakdown(S: Session, vids=None, over=None, mode="realtime", kinds=ALL_KINDS):
+    """最終出力の置換 (S)・脱落 (D)・挿入 (I) を原因別に数える。上流 (候補なし・列違い) と デコーダ側 (候補はあるのに選べない) の切り分け用"""
+    cfg = dataclasses.replace(S.cfg, **(over or {}))
+    M, A = S.fac.M, S.fac.A
+    cols = lambda k: set(np.flatnonzero(M[L2I[k]] > 0).tolist())
+    c_rel, c_cls, c_pair, c_src, c_del, c_ins = (Counter() for _ in range(6))
+    n_gt = n_match = 0
+    for v in (vids or S.vids):
+        vd = S.vds[v]
+        evs = sorted(select(vd.events, kinds), key=lambda e: (e.t, e.eid))
+        d = decode_realtime(S.fac, cfg, evs) if mode == "realtime" else decode_offline(S.fac, cfg, evs)
+        sc = score(vd, d["key_string"], d["text"], A)
+        kind_of = {e.eid: e.kind for e in vd.events}
+        ts = np.array([e.t for e in evs])
+        top = [int(np.argmax(e.q)) for e in evs]
+        gtf = np.asarray(vd.gt_frames)
+        n_gt += len(vd.gt_keys)
+        for op, gi, hj in sc["ops"]:
+            if op == "M":
+                n_match += 1
+            elif op == "S":
+                g, h = vd.gt_keys[gi], d["keys"][hj]
+                cg, ch = cols(g), cols(h.key)
+                rel = "同じ列 (行の取り違え)" if cg & ch else (
+                    "隣の列" if any(abs(a - b) == 1 for a in cg for b in ch) else "離れた列")
+                c_rel[rel] += 1
+                c_cls[("母音" if g in _VOWELS else "子音") + " → " + ("母音" if h.key in _VOWELS else "子音")] += 1
+                c_pair[f"{g}→{h.key}"] += 1
+                c_src["ghost" if h.ghost else kind_of.get(h.eid, "?")] += 1
+            elif op == "D":
+                g, f = vd.gt_keys[gi], vd.gt_frames[gi]
+                lo, hi = int(np.searchsorted(ts, f - 3, "left")), int(np.searchsorted(ts, f + 3, "right"))
+                if hi <= lo:
+                    c_del["±3F に候補なし (上流の見逃し)"] += 1
+                elif any(top[i] in cols(g) for i in range(lo, hi)):
+                    c_del["列の合う候補あり (デコーダが採用せず)"] += 1
+                else:
+                    c_del["候補はあるが列が違う (上流の列誤り)"] += 1
+            else:                                              # I
+                h = d["keys"][hj]
+                near = len(gtf) > 0 and int(np.min(np.abs(gtf - h.t))) <= 3
+                src = "ghost" if h.ghost else kind_of.get(h.eid, "?")
+                c_ins[src + (" / GT 打鍵の近く" if near else " / GT から離れている")] += 1
+
+    def tb(c, head):
+        rows = [{head: k, "件数": n, "GT 比": f"{100 * n / max(n_gt, 1):.1f}%"} for k, n in c.most_common()]
+        return tbl(rows) if rows else "(なし)"
+
+    S.say(f"\n■ 誤りの内訳 mode={mode} プール={tuple(kinds)} 設定差分={over or '-'}   GT {n_gt} 件 / 一致 {n_match} 件")
+    S.say("【置換 S: 正解キーと出力キーの列の関係】\n" + tb(c_rel, "関係"))
+    S.say("\n【置換 S: 母音/子音】\n" + tb(c_cls, "正解 → 出力"))
+    S.say("\n【置換 S: 多い組 (正解→出力) 上位 12】\n" + tb(Counter(dict(c_pair.most_common(12))), "組"))
+    S.say("\n【置換 S: 出力キーの由来】\n" + tb(c_src, "由来"))
+    S.say("\n【脱落 D】\n" + tb(c_del, "原因"))
+    S.say("\n【挿入 I】\n" + tb(c_ins, "由来 / 位置"))
+
+
+def lm_oracle_check(S: Session, orders=(3, 5), over=None, vids=None):
+    """【診断専用・評価値として報告しない】LM に打鍵した文章そのものを覚えさせた場合の CER。
+    LM の知識が (ほぼ) 完璧なときに、上流 (イベント・列確率・間隔) とデコーダの構造で届く限界の目安"""
+    cfg = dataclasses.replace(S.cfg, **(over or {}))
+    vids = list(vids or S.dev)
+    seqs = []
+    for v in vids:
+        for ch in S.vds[v].gt_chunks:
+            toks = romaji.kana_to_tokens(lenient_kana(S.fac.A, [ch]))
+            if toks:
+                seqs.append(romaji.tokens_to_ids(toks))
+    cands = [("現在の LM (Tatoeba)", S.lm)] + [
+        (f"打鍵文を覚えた LM N={N} (診断用)", build_model(seqs, N, [1] * N, verbose=False)) for N in orders]
+    rows = []
+    for label, lm in cands:
+        fac = Factory(lm, S.table, S.M, cfg)
+        scs, nout = [], 0
+        for v in vids:
+            d = decode_realtime(fac, cfg, S.vds[v].events)
+            scs.append(score(S.vds[v], d["key_string"], d["text"], fac.A))
+            nout += len(d["key_string"])
+        p = pooled(scs)
+        rows.append({"LM": label, "出力キー数": f"{nout} / GT {p['n']}", "letter CER": f"{p['cer']:.2%}",
+                     "S/D/I": f"{p['S']}/{p['D']}/{p['I']}", "かな CER": f"{p['kcer']:.2%}"})
+        print(f"  ... {label}: CER {p['cer']:.2%}")
+    S.say(f"\n■ LM の知識の上限 (診断専用。動画 {vids}。設定差分 {over or '-'})")
+    S.say(tbl(rows))
