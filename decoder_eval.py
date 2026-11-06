@@ -33,7 +33,7 @@ import pandas as pd
 import romaji
 from romaji import L2I, LETTERS, B_STATE, S_B, KeyAutomaton, SpellTable
 from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, Hyp, NEG, _HI, default_M, load_M
-from kana_lm import KanaLM, evaluate_lm, build_model
+from kana_lm import KanaLM, MixLM, evaluate_lm, build_model, make_reader, line_to_tokens, shingles
 
 WEAK_EID0 = 100000
 ALL_KINDS = ("ok", "floor", "cooldown", "weak")
@@ -1492,3 +1492,158 @@ def lm_oracle_check(S: Session, orders=(3, 5), over=None, vids=None):
         print(f"  ... {label}: CER {p['cer']:.2%}")
     S.say(f"\n■ LM の知識の上限 (診断専用。動画 {vids}。設定差分 {over or '-'})")
     S.say(tbl(rows))
+
+# ============================================================
+# 再現性の確認 / M の学習 / ドメイン LM の混合 (leave-one-video-out)
+# ============================================================
+def repro_check(S: Session, ov=None, n=2, vids=None):
+    """同じ設定で realtime を n 回回して結果が一致するかを確認し、既定値との差分を表示する"""
+    cfg = dataclasses.replace(S.cfg, **(ov or {}))
+    errs = []
+    for _ in range(n):
+        scs = []
+        for v in (vids or S.vids):
+            d = decode_realtime(S.fac, cfg, S.vds[v].events)
+            scs.append(score(S.vds[v], d["key_string"], d["text"], S.fac.A))
+        errs.append(pooled(scs)["err"])
+    base = dataclasses.asdict(DecoderConfig())
+    diff = {k: v for k, v in dataclasses.asdict(cfg).items() if v != base[k]}
+    S.say(f"\n■ 再現性の確認: 誤り数 {errs} → " + ("一致" if len(set(errs)) == 1 else "★不一致 (実行間で状態が漏れている)"))
+    S.say(f"  既定値と違う設定: {diff}")
+
+
+def chunks_ids(S: Session, vids):
+    """動画の GT チャンク (打鍵したキー列の寛容パース) -> トークン id 列のリスト (誤打鍵を含む)"""
+    seqs = []
+    for v in vids:
+        for ch in S.vds[v].gt_chunks:
+            toks = romaji.kana_to_tokens(lenient_kana(S.fac.A, [ch]))
+            if toks:
+                seqs.append(romaji.tokens_to_ids(toks))
+    return seqs
+
+
+def _key_col_counts(S: Session, vids):
+    cnt = np.zeros_like(S.M)
+    for v in vids:
+        vd = S.vds[v]
+        by = {e.eid: e for e in vd.events}
+        for k, pid in zip(vd.gt_keys, vd.gt_pid):
+            e = by.get(pid)
+            if e is not None:
+                cnt[L2I[k], int(np.argmax(e.q))] += 1.0
+    return cnt
+
+
+def m_table(S: Session, vids=None, min_n=4):
+    """GT の文字キーに対応づいたイベントの Top-1 列の頻度 (M の学習データそのもの)"""
+    cnt = _key_col_counts(S, list(vids or S.dev))
+    rows = []
+    for k in LETTERS:
+        n = int(cnt[L2I[k]].sum())
+        if n >= min_n:
+            rows.append({"キー": k, "n": n,
+                         "M の既定の列": "/".join(str(c) for c in np.flatnonzero(S.M[L2I[k]] > 0)),
+                         "Top-1 列の頻度": " ".join(f"c{c}:{int(x)}" for c, x in enumerate(cnt[L2I[k]]) if x)})
+    S.say("\n■ GT の文字キーに対応づいたイベントの Top-1 列の頻度 (M の学習データ)")
+    S.say(tbl(rows))
+
+
+def learn_M(S: Session, vids, alpha=5.0):
+    """M[x,c] ∝ alpha * M0[x,c] + (キー x に対応づいたイベントの Top-1 列が c だった回数)。M0 = 許容列への均等配分"""
+    M = alpha * default_M() + _key_col_counts(S, list(vids))
+    return M / M.sum(axis=1, keepdims=True)
+
+
+def lovo_builder(S: Session, lam=0.0, learn_m=False, alpha=5.0, n_small=3):
+    """lovo_eval 用: 学習側の動画 train から (任意で) ドメイン LM と M を作り、Factory を返す"""
+    def build(train):
+        if lam == 0 and not learn_m:
+            return S.fac
+        lm = S.lm
+        if lam > 0:
+            small = build_model(chunks_ids(S, train), n_small, [1] * n_small, verbose=False)
+            lm = MixLM([S.lm, small], [1.0 - lam, lam])
+        M = learn_M(S, train, alpha) if learn_m else S.M
+        return Factory(lm, S.table, M, S.cfg)
+    return build
+
+
+def lovo_eval(S: Session, variants, mode="realtime"):
+    """各 dev 動画を『他の dev 動画だけから作った LM / M』で評価する。
+    variants = [(ラベル, build(train_vids) -> Factory, 設定の差分 dict), ...]"""
+    if len(S.dev) < 2:
+        S.say("※ dev が 1 本だけのため、学習と評価が同じ動画 (in-sample)")
+    rows = []
+    for label, build, ov in variants:
+        cfg = dataclasses.replace(S.cfg, **ov)
+        scs, nout = [], 0
+        for v in S.dev:
+            train = [w for w in S.dev if w != v] or [v]
+            fac = build(train)
+            evs = S.vds[v].events
+            d = decode_realtime(fac, cfg, evs) if mode == "realtime" else decode_offline(fac, cfg, evs)
+            scs.append(score(S.vds[v], d["key_string"], d["text"], fac.A))
+            nout += len(d["key_string"])
+        p = pooled(scs)
+        rows.append({"条件": label, "出力キー数": f"{nout} / GT {p['n']}", "letter CER": f"{p['cer']:.2%}", "誤り数": p["err"],
+                     **{v: f"{sc['cer']:.2%}" for v, sc in zip(S.dev, scs)},
+                     "S/D/I": f"{p['S']}/{p['D']}/{p['I']}", "かな CER": f"{p['kcer']:.2%}"})
+        print(f"  ... {label}: CER {p['cer']:.2%}")
+    S.say(f"\n■ leave-one-video-out (mode={mode})。各動画は、他の dev 動画だけから作った LM / M で評価")
+    S.say(tbl(rows))
+
+def assign_typed(S: Session, typed_path="typed_sentences.txt", k=3, min_share=0.5):
+    """typed_sentences.txt の各行を、GT の打鍵 (寛容パースしたかな) と k-gram が最も重なる動画に割り当てる。
+    ひらがな行と漢字行が同じ読みで並んでいても 1 つにまとめる。長音は『繰り返し』『無視』の両方で照合する
+    (Minus で打っていれば GT に無いため)。返り値: ({動画: [トークン id 列]}, 割り当て表の行)"""
+    read = make_reader("auto")
+    gt = {v: shingles(mora_tokens(lenient_kana(S.fac.A, S.vds[v].gt_chunks)), k) for v in S.vds}
+    with open(typed_path, encoding="utf-8") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    seen, out, rows = set(), {v: [] for v in S.vds}, []
+    for n, text in enumerate(lines, 1):
+        rep = line_to_tokens(text, read, "repeat")
+        drp = line_to_tokens(text, read, "drop")
+        if rep is None or drp is None:
+            rows.append({"行": n, "モーラ": "-", "割り当て": "読めず (数字を含む行など)", "重なり": "-"})
+            continue
+        if tuple(rep) in seen:
+            rows.append({"行": n, "モーラ": len(rep), "割り当て": "(同じ読みの行と重複)", "重なり": "-"})
+            continue
+        seen.add(tuple(rep))
+        share = {v: max(len(shingles(t, k) & gt[v]) / max(len(shingles(t, k)), 1) for t in (rep, drp)) for v in gt}
+        best = max(share, key=share.get)
+        ok = share[best] >= min_share
+        if ok:
+            out[best].append(romaji.tokens_to_ids(rep))
+        rows.append({"行": n, "モーラ": len(rep), "割り当て": best if ok else "不明",
+                     "重なり": " / ".join(f"{v}:{share[v]:.0%}" for v in gt)})
+    return out, rows
+
+
+def lovo_builder_typed(S: Session, typed_by_vid, lam, n_small=3, learn_m=False, alpha=8.0):
+    """lovo_eval 用: 評価動画以外の動画で打った文章 (きれいなかな。assign_typed の結果) から小 LM を作って混ぜる"""
+    def build(train):
+        seqs = [s for v in train for s in typed_by_vid.get(v, [])]
+        lm = S.lm
+        if lam > 0 and seqs:
+            lm = MixLM([S.lm, build_model(seqs, n_small, [1] * n_small, verbose=False)], [1.0 - lam, lam])
+        M = learn_M(S, train, alpha) if learn_m else S.M
+        return Factory(lm, S.table, M, S.cfg)
+    return build
+
+_POS = {   # 標準配列のキー中心の x 位置 (単位 = キー幅、a = 0。上段は -0.25、下段は +0.5 ずれる)
+    **{k: i - 0.25 for i, k in enumerate("qwertyuiop")},
+    **{k: float(i) for i, k in enumerate("asdfghjkl")},
+    **{k: i + 0.5 for i, k in enumerate("zxcvbnm")},
+}
+
+def geometry_M(M0, sigma=0.5):
+    """M0 と同じ許容列だけを残し、その中の重みをキーの物理位置からの距離 exp(-d^2/2σ^2) にする (学習しない事前分布)"""
+    M = np.zeros_like(M0)
+    for k, pos in _POS.items():
+        i = L2I[k]
+        for c in np.flatnonzero(M0[i] > 0):
+            M[i, c] = math.exp(-((pos - c) ** 2) / (2 * sigma ** 2))
+    return M / M.sum(axis=1, keepdims=True)

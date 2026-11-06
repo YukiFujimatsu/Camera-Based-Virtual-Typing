@@ -72,7 +72,7 @@ class DecoderConfig:
     detect_lag: int = 2         # u = i + detect_lag (ピーク判定に acts[i+1] が必要 = フレーム i+2 で使える)
     csv_delay: int = 4          # CSV の frame が i + (この値) で作られている場合の逆算用 (log_tier2 に i が無いため)
     # --- 統合重み (全項が対数確率なので 1.0 が基準) ---
-    w_l: float = 1.0            # LM + 綴り + オートマトン
+    w_l: float = 0.75            # LM + 綴り + オートマトン
     w_e: float = 1.0            # 列確率 -> 文字尤度
     w_x: float = 1.0            # 存在確率
     w_t: float = 1.0            # 打鍵間隔
