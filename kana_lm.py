@@ -333,7 +333,7 @@ def make_reader(kind="auto"):
             if getattr(tagger("東京")[0].feature, "kana", None):
                 print("[reader] fugashi + unidic (仮名形 kana)")
                 return _fugashi_reader(tagger, "kana")
-            print("[reader] fugashi に 'kana' が無い (unidic-lite?) -> pykakasi を試します (pip install unidic で kana 対応)")
+            print("[reader] fugashi の辞書に仮名形 'kana' が無い -> pykakasi を試します")
         except Exception as e:
             print(f"[reader] fugashi 使用不可: {e}")
     if kind in ("auto", "pykakasi"):
@@ -346,7 +346,7 @@ def make_reader(kind="auto"):
     if tagger is not None:
         print("[reader] 警告: 発音形 pron で代用 (は->わ, 長音が『ー』) -> 打鍵と食い違う可能性が高い")
         return _fugashi_reader(tagger, "pron")
-    raise RuntimeError("読み変換器が使えません: pip install fugashi unidic (+ python -m unidic download) / pip install pykakasi / READER='kana'")
+    raise RuntimeError("読み変換器が使えません: pip install fugashi unidic-lite / pip install pykakasi / READER='kana'")
 
 
 def line_to_tokens(text, read, long_vowel="repeat"):
