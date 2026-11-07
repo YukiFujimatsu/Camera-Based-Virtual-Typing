@@ -21,6 +21,7 @@ import random
 import time
 import unicodedata
 from collections import Counter, OrderedDict
+import re
 
 import numpy as np
 
@@ -30,6 +31,9 @@ from romaji import BOS_ID, EOS_ID, VOCAB
 BITS = 8                                     # 1 トークン 8 bit。次数 N <= 7 で int64 に収まる
 MASK1 = (1 << BITS) - 1
 assert len(VOCAB) <= (1 << BITS)
+
+_HONORIFIC = {"はは": "かあ", "ちち": "とう", "あに": "にい", "あね": "ねえ"}
+_HONORIFIC_RE = re.compile("お(はは|ちち|あに|あね)(さん|ちゃん|さま)")
 
 
 # ============================================================
@@ -354,6 +358,8 @@ def line_to_tokens(text, read, long_vowel="repeat"):
     if rd is None:
         return None
     rd = "".join(c for c in rd if not _is_ignorable(c))
+    rd = romaji.to_hiragana(rd)
+    rd = _HONORIFIC_RE.sub(lambda m: "お" + _HONORIFIC[m.group(1)] + m.group(2), rd)
     return romaji.kana_to_tokens(rd, long_vowel) or None
 
 

@@ -380,6 +380,7 @@ def kana_to_tokens(s: str, long_vowel: str = "repeat") -> Optional[List[str]]:
 def fit_spelling_weights(keystrings: Sequence[str], table: Optional[SpellTable] = None,
                          iters: int = 8, prior: float = 2.0, verbose: bool = True) -> SpellTable:
     table = table or SpellTable()
+    prior_tab = SpellTable()
     for it in range(iters):
         A = KeyAutomaton(table)
         cnt = defaultdict(float)
@@ -417,13 +418,14 @@ def fit_spelling_weights(keystrings: Sequence[str], table: Optional[SpellTable] 
                             n_nn += post
                     elif tok != SOKUON_ID:
                         cnt[(tok, sp)] += post
-        new = SpellTable(min(max((n_bare + prior * table.w_bare) / (n_bare + n_nn + prior), 0.05), 0.95))
+        new = SpellTable(min(max((n_bare + prior * prior_tab.w_bare) / (n_bare + n_nn + prior), 0.05), 0.95))
         for m in MORAS:
             sps = table.spell[m]
             if len(sps) == 1:
                 continue
-            tot = sum(cnt.get((TID[m], k), 0.0) + prior * w for k, w in sps)
-            new.spell[m] = [(k, (cnt.get((TID[m], k), 0.0) + prior * w) / tot) for k, w in sps]
+            pw = dict(prior_tab.spell[m])
+            tot = sum(cnt.get((TID[m], k), 0.0) + prior * pw[k] for k, _ in sps)
+            new.spell[m] = [(k, (cnt.get((TID[m], k), 0.0) + prior * pw[k]) / tot) for k, _ in sps]
         table = new
         if verbose:
             print(f"  [EM {it + 1}/{iters}] 対数尤度 {ll:.2f} (使用 {used} / 構文不可 {skipped} 行)  w_bare={table.w_bare:.3f}")
