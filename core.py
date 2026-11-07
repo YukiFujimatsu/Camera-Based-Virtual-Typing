@@ -15,6 +15,7 @@ from mediapipe.tasks.python import vision
 # 共通パラメータ設定 (ここで一元管理)
 # ==========================================
 BEST_PARAMS = {
+    "delay_fixed": 4,
     "cd_same_lane": 11,
     "cd_same_hand": 3,
     "cd_other_hand": 4,
@@ -741,7 +742,7 @@ class OpticalFlowInferenceEngine:
     def simulate_detection(self, winsize, poly_n, poly_sigma, thresh_ratio,
                            cd_same_lane, cd_same_hand, cd_other_hand, hard_gap,
                            lane_weights, lane_alphas_ratio, echo_ratio=float("inf"), k_median=0.0,
-                           top_k=2, cand_win=1, emission=None, exist=None):
+                           top_k=2, cand_win=1, emission=None, exist=None, delay_fixed=None):
         """返り値: KeyEvent (dict) のリスト。採用(status="ok")も遮断(floor/cooldown)も含み frame 昇順。
         従来の `lane`/`is_blocked`/`act`/`cd_left`/`why` はそのまま読める。最適化(optuna)から呼ぶ場合は
         top_k=1 を渡すと追加コストはほぼゼロ。
@@ -781,7 +782,7 @@ class OpticalFlowInferenceEngine:
         # delayの自動推論
         valid_peaks = [p["i"] for p in raw_preds if not p["blocked"]]
         gt_frames = [g["frame"] for g in self.gt_list]
-        delay = estimate_delay(valid_peaks, gt_frames)
+        delay = int(delay_fixed) if delay_fixed is not None else estimate_delay(valid_peaks, gt_frames)
 
         self.last_acts = acts.copy()
         self.last_delay = delay

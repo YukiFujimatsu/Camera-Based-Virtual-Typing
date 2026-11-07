@@ -891,7 +891,7 @@ ABLATIONS = [
     ("存在項を弱める w_x=0.5", {"w_x": 0.5}, ALL_KINDS, None),
     ("存在項を強める w_x=2.0", {"w_x": 2.0}, ALL_KINDS, None),
     ("間隔モデルなし w_t=0", {"w_t": 0.0}, ALL_KINDS, None),
-    ("ゴーストなし m_max=0", {"m_max": 0}, ALL_KINDS, None),
+    ("ゴースト有り m_max=2", {"m_max": 2}, ALL_KINDS, None),
     ("LM なし w_l=0 (オートマトンだけ)", {"w_l": 0.0}, ALL_KINDS, None),
     ("列確率なし w_e=0 (LM + タイミングだけ)", {"w_e": 0.0}, ALL_KINDS, None),
     ("列の事前補正なし kappa_p=0", {"kappa_p": 0.0}, ALL_KINDS, None),     # ABLATIONS の kappa_p=0.5 の行と差し替え 
@@ -900,10 +900,10 @@ ABLATIONS = [
 ]
 
 
-def run_ablation(S: Session, vids=None):
+def run_ablation(S: Session, vids=None, mode="realtime"):
     vids = list(vids or S.vids)
     say, cfg = S.say, S.cfg
-    say(f"\n{'=' * 72}\n アブレーション (offline デコード, letter CER。動画 {vids})\n{'=' * 72}")
+    say(f"\n{'=' * 72}\n アブレーション {mode} デコード, letter CER。動画 {vids})\n{'=' * 72}")
     rows, base_cer = [], None
     for label, ov, kinds, tr in ABLATIONS:
         c = dataclasses.replace(cfg, **ov)
@@ -912,7 +912,7 @@ def run_ablation(S: Session, vids=None):
             evs = select(S.vds[v].events, kinds)
             if tr == "flat":
                 evs = _flat(evs, cfg.pi_ok_default)
-            d = decode_offline(S.fac, c, evs)
+            d = decode_realtime(S.fac, c, evs) if mode == "realtime" else decode_offline(S.fac, c, evs)
             sc = score(S.vds[v], d["key_string"], d["text"], S.fac.A)
             scs.append(sc)
             r[v] = f"{sc['cer']:.2%}"
