@@ -1647,3 +1647,40 @@ def geometry_M(M0, sigma=0.5):
         for c in np.flatnonzero(M0[i] > 0):
             M[i, c] = math.exp(-((pos - c) ** 2) / (2 * sigma ** 2))
     return M / M.sum(axis=1, keepdims=True)
+
+def chunk_errors(vd, ops):
+    """edit_align の ops を GT チャンク (≒ 1 文) ごとの (GT 数, 誤り数) に集計する。挿入は直前の GT 打鍵のチャンクに数える"""
+    sizes = np.array([len(c) for c in vd.gt_chunks])
+    ends = np.cumsum(sizes)
+    errs = np.zeros(len(sizes))
+    last = 0
+    for op, gi, _hj in ops:
+        if gi >= 0:
+            last = gi
+        if op != "M":
+            errs[min(int(np.searchsorted(ends, last, side="right")), len(sizes) - 1)] += 1
+    return sizes.astype(float), errs
+
+
+def bootstrap_cer(S, vids=None, labels=None, B=2000, seed=0):
+    """文 (GT チャンク) を単位にしたブートストラップ。方式ごとの CER の 95% 区間と、realtime との差の区間"""
+    vids = list(vids or S.test or S.dev)
+    labels = list(labels or [l for l in S.per[vids[0]] if l != L_OFF])
+    n = np.concatenate([chunk_errors(S.vds[v], S.per[v][labels[0]]["ops"])[0] for v in vids])
+    E = {l: np.concatenate([chunk_errors(S.vds[v], S.per[v][l]["ops"])[1] for v in vids]) for l in labels}
+    idx = np.random.default_rng(seed).integers(0, len(n), size=(B, len(n)))
+    den = n[idx].sum(axis=1)
+    cer = {l: E[l][idx].sum(axis=1) / den for l in labels}
+    ref = L_RT if L_RT in cer else None
+    rows = []
+    for l in labels:
+        lo, hi = np.percentile(cer[l], [2.5, 97.5])
+        r = {"方式": l, "CER": f"{E[l].sum() / n.sum():.1%}", "95% 区間": f"{lo:.1%} – {hi:.1%}"}
+        if ref and l != ref:
+            d = (cer[l] - cer[ref]) * 100
+            a, b = np.percentile(d, [2.5, 97.5])
+            r["方式 − realtime (pt)"] = f"{d.mean():+.1f} [{a:+.1f}, {b:+.1f}]"
+        rows.append(r)
+    S.say(f"\n■ 文単位のブートストラップ (動画 {vids}, 文 {len(n)} 個, 打鍵 {int(n.sum())} 件, B={B})")
+    S.say(tbl(rows))
+    S.say("  ※ 区間は『同じ動画・同じ文の中でのばらつき』だけを反映する。動画間・使用者間のばらつきは含まない")
