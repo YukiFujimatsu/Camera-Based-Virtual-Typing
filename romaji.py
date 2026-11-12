@@ -3,23 +3,20 @@
 """
 romaji.py : ローマ字入力 (a-z のみ) の音節オートマトンと綴り表
 
-構成
-  SpellTable     モーラ -> [(キー列, 重み)]。訓令式寄りの初期値。fit_spelling_weights() で EM 学習可
-  KeyAutomaton   状態 B (モーラ境界) / NODE(n) (綴りの途中。n 行ノードは「ん」の保留を兼ねる) / T(c) (促音の 1 つ目の子音)
-                 expand(state, ctx, row_fn) -> [Trans(key, state, emit, prob)]
-                   row_fn(ctx) = KanaLM.row_stream (トークン上の確率ベクトル, BOS/EOS は 0)
-                   prob は「そのキーを打つ確率」= 接頭辞質量の比 (子の総和で正規化)。emit は確定したトークン id の組
-                 flush(state) : 入力終端での確定トークン (n ノードなら「ん」)。確定できない状態は None
-                 parse_to_kana(keys) : 打鍵列 -> かな (Viterbi, LM なし。GT の検証・EM 用)
+  SpellTable           モーラ -> [(キー列, 重み)]。訓令式寄りの初期値 (事前分布)
+  KeyAutomaton         状態 B (モーラ境界) / NODE (綴りの途中。n 行ノードは「ん」の保留を兼ねる) / T (促音の 1 つ目の子音)
+    expand(state, ctx, row_fn) -> [Trans(key, state, emit, prob)]
+        row_fn(ctx) = KanaLM.row_stream。prob は「そのキーを打つ確率」= 接頭辞質量の比 (子の総和で正規化)
+    flush(state)       : 入力終端で確定するトークン (n ノードなら「ん」)。確定できない状態は None
+    parse_lenient(keys): 打鍵列 -> かな (LM なしの Viterbi。失敗しない)。評価の参照かな用
+  fit_spelling_weights : 打鍵列から綴り重みを EM 学習 (事前分布は初期値に固定)
+  kana_to_tokens       : かな -> モーラ列 (長音符は直前の母音を繰り返す)
 近似: 「ん」「っ」の直後にさらに「ん」「っ」が続く連鎖は先読み質量から除く。促音は『tti』形式のみ ('tchi' は非対応)
-使い方: KeyAutomaton(SpellTable()) と fit_spelling_weights(打鍵列のリスト) を import して使う (実行用の入口は持たない)
 """
 from __future__ import annotations
 
 import json
 import math
-import os
-import sys
 from collections import defaultdict, namedtuple
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -78,8 +75,8 @@ def _parse_spec(spec: str) -> Dict[str, Tuple[str, ...]]:
     return d
 
 
-_SPELL_KEYS = _parse_spec(_SPEC)
-MORAS: List[str] = list(_SPELL_KEYS)
+SPELL_KEYS = _parse_spec(_SPEC)          # モーラ -> 綴りのタプル (先頭が主綴り)
+MORAS: List[str] = list(SPELL_KEYS)
 VOCAB: List[str] = [BOS, EOS] + MORAS + [HATSUON, SOKUON]
 TID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
 V = len(VOCAB)
@@ -105,7 +102,7 @@ class SpellTable:
     def __init__(self, w_bare: float = 0.7):
         self.w_bare = float(w_bare)
         self.spell: Dict[str, List[Tuple[str, float]]] = {
-            m: list(zip(sps, _DEFAULT_W[len(sps)])) for m, sps in _SPELL_KEYS.items()}
+            m: list(zip(sps, _DEFAULT_W[len(sps)])) for m, sps in SPELL_KEYS.items()}
 
     def to_dict(self) -> dict:
         return {"w_bare": self.w_bare,
@@ -266,18 +263,6 @@ class KeyAutomaton:
             return (HATSUON_ID,)
         return None
 
-    def allowed_keys(self, state) -> set:
-        """LM を使わない構造上の許容キー (a-z)"""
-        kind, a = state
-        if kind == S_T:
-            return {LETTERS[a]}
-        if kind == S_B:
-            return set(self.ch[0])
-        ks = set(self.ch[a])
-        if a == self.n_node:
-            ks |= {c for c in self.ch[0] if c not in VOWELS and c != "y"}
-        return ks
-
     # ---------- 参照用パーサ (LM なし) ----------
     def _arcs(self, keys: str):
         n, wb = len(keys), self.table.w_bare
@@ -306,9 +291,12 @@ class KeyAutomaton:
                         arcs[i].append((i + 1, HATSUON_ID, "n", wb))
         return arcs
 
-    def parse_spans(self, keys: str):
+    def parse_lenient(self, keys: str) -> str:
+        """打鍵列 -> かな (LM なしの Viterbi)。構文に当てはまらない文字は文字のまま残す (失敗しない)。評価の参照かな用"""
         keys = "".join(c for c in keys.lower() if c in L2I)
         n = len(keys)
+        if n == 0:
+            return ""
         arcs = self._arcs(keys)
         best = [-math.inf] * (n + 1)
         back = [None] * (n + 1)
@@ -316,29 +304,24 @@ class KeyAutomaton:
         for i in range(n):
             if best[i] == -math.inf:
                 continue
-            for j, tok, sp, w in arcs[i]:
+            cand = [(j, tok, w) for (j, tok, _sp, w) in arcs[i]] + [(i + 1, None, 1e-6)]
+            for j, tok, w in cand:
                 s = best[i] + math.log(max(w, 1e-12))
                 if s > best[j]:
-                    best[j], back[j] = s, (i, tok, sp)
-        if best[n] == -math.inf:
-            return None
-        out, j = [], n
+                    best[j], back[j] = s, (i, tok)
+        pieces, j = [], n
         while j > 0:
-            i, tok, sp = back[j]
-            out.append((tok, i, j, sp))
+            i, tok = back[j]
+            pieces.append(VOCAB[tok] if tok is not None else keys[i:j])
             j = i
-        return out[::-1]
-
-    def parse_to_kana(self, keys: str) -> Optional[str]:
-        sp = self.parse_spans(keys)
-        return None if sp is None else "".join(VOCAB[t] for t, _, _, _ in sp)
+        return "".join(reversed(pieces))
 
 
 # ============================================================
 # かな -> トークン列 (長音は直前の母音を繰り返す)
 # ============================================================
 _MORA_SET = set(MORAS)
-_VOWEL_OF = {m: sps[0][-1] for m, sps in _SPELL_KEYS.items()}
+_VOWEL_OF = {m: sps[0][-1] for m, sps in SPELL_KEYS.items()}
 _V2KANA = {"a": "あ", "i": "い", "u": "う", "e": "え", "o": "お"}
 
 
@@ -376,6 +359,7 @@ def kana_to_tokens(s: str, long_vowel: str = "repeat") -> Optional[List[str]]:
 
 # ============================================================
 # 綴り重みの EM 学習 (打鍵癖への適応。LM は使わず、綴りの選択だけを学ぶ)
+#   事前分布は初期値 (SpellTable()) に固定。反復ごとに動かすと、少数回の観測で重みが極端に偏る
 # ============================================================
 def fit_spelling_weights(keystrings: Sequence[str], table: Optional[SpellTable] = None,
                          iters: int = 8, prior: float = 2.0, verbose: bool = True) -> SpellTable:

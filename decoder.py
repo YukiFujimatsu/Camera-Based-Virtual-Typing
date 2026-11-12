@@ -4,23 +4,24 @@
 decoder.py : 打鍵イベント (列確率 + 存在確率 + 時刻) -> かな文字列 のビーム探索デコーダ
 
 構成
-  DecoderConfig   全パラメータ (Part 2 §9 の表と対応)
+  DecoderConfig   全パラメータ。既定値 = 凍結設定 (dev 2 動画 377 打鍵で選んだ値。test では変更しない)
   EventObs        1 イベント (from_row で log_events_*.csv / log_tier2_gap_queries_*.csv の行から作る)
   BeamCore        1 イベント分の探索 (採用 / スキップ / ゴースト挿入) と確定判定の部品
-  BeamDecoder     オフライン一括デコード  decode(events) -> DecodeResult
-  RealtimeDecoder 表示 (release) と確定 (commit) の制御つき。push_events / tick / finalize -> Update
+  BeamDecoder     オフライン一括デコード  decode(events) -> DecodeResult   (参考。目的関数の最適解は脱落に崩壊する)
+  RealtimeDecoder 表示 (release) と確定 (commit) の制御つき。push_events / tick / finalize -> Update  (本番の経路)
   run_stream      イベントを到着時刻順に流して Update 列を返す (評価用)
 
-依存: numpy, romaji.py, KanaLM (build_lm.py)。core.py は import しない (cv2 / mediapipe 不要)
+依存: numpy, romaji.py, KanaLM (kana_lm.py)。core.py は import しない (cv2 / mediapipe 不要)
 時間軸: t = i + delay (推定打鍵フレーム) / u = i + detect_lag (イベントが使える最早フレーム)。delay=4 固定
-列 col は物理キー列 0..9 (core.to_col 済み)。M[x, c] は core.TOLERANT_LANE_MAP の許容列に均等配分 (core.key_col_matrix と同じ)
-近似: 手別の最終採用時刻はゴーストでは更新しない / テンポ T̂ は全仮説共通 / 確定済み時刻より古い遅延イベントは捨てる
+列 col は物理キー列 0..9 (core.to_col 済み)。M[x, c] は core.TOLERANT_LANE_MAP の許容列に均等配分
+近似: 手別の最終採用時刻はゴーストでは更新しない / 確定済み時刻より古い遅延イベントは捨てる
 """
 from __future__ import annotations
 
 import bisect
 import json
 import math
+import time
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -28,7 +29,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 import romaji
-from romaji import B_STATE, L2I, S_B, KeyAutomaton
+from romaji import B_STATE, L2I, KeyAutomaton
 
 N_COLS = 10
 NEG = -10 ** 9
@@ -50,7 +51,7 @@ def default_M() -> np.ndarray:
 
 
 def load_M(path: str) -> np.ndarray:
-    """JSON ({"a": [10 個の数値], ...} か 26x10 の配列)。行は和 1 に正規化する。学習した M を渡すとき用"""
+    """JSON ({"a": [10 個の数値], ...} か 26x10 の配列)。行は和 1 に正規化する"""
     with open(path, encoding="utf-8") as f:
         d = json.load(f)
     M = np.zeros((26, N_COLS))
@@ -68,87 +69,70 @@ def load_M(path: str) -> np.ndarray:
 @dataclass
 class DecoderConfig:
     # --- 時間軸 [frame] ---
-    delay: int = 4              # t = i + delay (推定打鍵フレーム。実運用では固定)
+    delay: int = 4              # t = i + delay (推定打鍵フレーム。上流で固定)
     detect_lag: int = 2         # u = i + detect_lag (ピーク判定に acts[i+1] が必要 = フレーム i+2 で使える)
-    csv_delay: int = 4          # CSV の frame が i + (この値) で作られている場合の逆算用 (log_tier2 に i が無いため)
-    # --- 統合重み (全項が対数確率なので 1.0 が基準) ---
-    w_l: float = 0.75            # LM + 綴り + オートマトン
+    csv_delay: int = 4          # log_tier2 に i 列が無いため、frame - csv_delay で逆算する
+    # --- 統合重み (全項が対数確率なので 1.0 が基準。w_l だけ dev で選んだ: 0.75) ---
+    w_l: float = 0.75           # LM + 綴り + オートマトン
     w_e: float = 1.0            # 列確率 -> 文字尤度
     w_x: float = 1.0            # 存在確率
     w_t: float = 1.0            # 打鍵間隔
     w_g: float = 1.0            # ゴースト (検出漏れ率)
     gamma_e: float = 1.0        # logE の指数
-    kappa_p: float = 1.0        # 列の事前確率 (letter_prior から作る) で割る強さ。0=割らない
-    col_prior_floor: float = 0.02 # 列の事前確率の下限 (まれな列 col9 などで尤度比が暴れないように)
+    kappa_p: float = 1.0        # 列確率を列の事前確率で割る強さ (1.0 = 尤度比。0 だと全スキップに崩壊する)
+    col_prior_floor: float = 0.02   # 列の事前確率の下限 (まれな列で尤度比が暴れないように)
     # --- 探索 ---
     beam_width: int = 24
     beam_delta: float = 12.0    # 最良からこの nats 以内だけ残す
-    char_prune_nats: float = 6.5  # イベントの logE 最大値からこれ以上低い文字は採用候補にしない
-    hard_gap: int = 3           # 同じ手の 2 打鍵の最小間隔 [F] (core の hard_gap と同じ)
-    incomplete_penalty: float = 6.0  # 終端でモーラが途中の仮説への罰
+    char_prune_nats: float = 6.5    # イベントの logE 最大値からこれ以上低い文字は採用候補にしない
+    hard_gap: int = 3           # 同じ手の 2 打鍵の最小間隔 [F] (上流の hard_gap と同じ)
+    incomplete_penalty: float = 6.0     # 終端でモーラが途中の仮説への罰
     cache_size: int = 50000
-    # --- 欠落 (ゴースト) ---
+    # --- 欠落 (ゴースト)。既定は無効 (m_max=0): 有効にすると誤りが +42 件増える (ablation) ---
     m_max: int = 0
     k_ghost: int = 4            # ゴーストに使う文字数 (LM 上位)
     ghost_min_gap: float = 8.0  # m 個のゴーストを許す最小間隔 = max(ghost_min_gap, ghost_gap_per*(m+1))
     ghost_gap_per: float = 4.0
+    ghost_max_gap: float = 40.0     # これ以上の間隔は『休止』とみなしゴーストを入れない
+    ghost_delta: float = 6.0        # 最良仮説からこの nats 以内の仮説だけゴーストを展開する
+    ghost_keep: int = 8             # 各 m で残すゴースト列の候補数 (スコア上位)
     miss_col0: float = 0.25     # col0 (a/q/z) の検出漏れ率
     miss_other: float = 0.10
     # --- 存在確率 (イベント種別ごとの π = 本物の打鍵である確率) ---
-    pi_floor: float = 0.03
-    pi_cd: float = 0.15
+    pi_floor: float = 0.03      # 仮置き (実測していない)
+    pi_cd: float = 0.15         # 仮置き (実測していない)
     rho_t2: float = 0.88        # Tier-2 の p_exist = 欠落かつ Top-1 列が正しい確率 -> ÷ρ で存在確率に
     pi_ok_default: float = 0.96
     pi_weak_default: float = 0.20
     pi_min: float = 1e-3
     pi_max: float = 0.999
-    # --- 打鍵間隔 ---
-    kappa_gap: float = 9.0
-    tempo0: float = 5.5
-    tempo_alpha: float = 0.0
-    tempo_lo: float = 3.0
-    tempo_hi_mult: float = 1.6
-    eps_pause: float = 0.03
-    lam_pause: float = 0.04
-    eps_burst: float = 0.02     # 両手がほぼ同時の打鍵 (g が 0〜burst_len) 用の一様成分
-    burst_len: float = 4.0
-    # --- 種別別の打鍵間隔 (gap_typed=True のとき)。種別 = 直前のキーでモーラが完結したか ---
-    gap_typed: bool = False     # 旧 True。CER に差がなく、leave-one-out が不安定
+    # --- 打鍵間隔: Gamma(kappa_gap, tempo0/kappa_gap) + 休止 (指数) + 短間隔 (一様)。dev の GT 間隔から最尤推定 ---
     kappa_gap: float = 7.65
     tempo0: float = 6.05
     eps_pause: float = 0.232
     lam_pause: float = 0.0475
-    kappa_s: float = 3.0        # 『モーラ先頭のキー』 (直前でモーラ完結): Gamma 形状 / 平均 [F] / 休止成分の質量 / 減衰率
-    mean_s: float = 9.5
-    eps_s: float = 0.10
-    lam_s: float = 0.05
-    kappa_c: float = 5.0        # 『モーラ途中のキー』
-    mean_c: float = 5.3
-    eps_c: float = 0.03
-    lam_c: float = 0.08
+    eps_burst: float = 0.02     # 両手がほぼ同時の打鍵 (間隔が 0〜burst_len) 用の一様成分
+    burst_len: float = 4.0
+    gap_ref: bool = True        # True: 間隔の密度を基準密度 1/tempo0 (偽イベントが任意の時刻に出る密度) で割る
     # --- 表示・確定 ---
-    tau_show: float = 0.85
-    wait_max: int = 4
+    tau_show: float = 0.85      # 事後確率がこれ以上なら即表示
+    wait_max: int = 4           # 即表示できないとき、最大でこれだけ待つ [F]
     r_max: int = 6              # 訂正できるキー数
     a_max: int = 45             # これより古い打鍵は確定 [F]
     p_flush: int = 40           # この無入力で全確定 [F]
     conv_margin: float = 8.0    # 収束判定に使う仮説の範囲 (最良からの nats)
-    
-    ghost_max_gap: float = 40.0   # これ以上の間隔は『休止』とみなしゴーストを入れない (上流の Tier-2 窓 pause=40F と同じ)
-    ghost_delta: float = 6.0      # 最良仮説からこの nats 以内の仮説だけゴーストを展開する
-    ghost_keep: int = 8           # 各 m で残すゴースト列の候補数 (スコア上位)
-    gap_ref: bool = True          # True: f_gap を基準密度 1/T̂ (偽イベントが任意の時刻に出る密度) で割る
 
     def to_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "DecoderConfig":
+        """未知のキーは無視する (旧版の JSON を読めるようにするため)"""
         names = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in names})
 
     def worst_latency(self, compute: int = 1) -> int:
-        """打鍵フレーム t から見た最悪の表示遅延 [F] (負なら先出し)。目標は 5F 未満"""
+        """打鍵フレーム t から見た ok イベントの最悪の表示遅延 [F] (負なら先出し)。目標は 5F 未満"""
         return self.wait_max + compute - (self.delay - self.detect_lag)
 
     def warnings(self) -> List[str]:
@@ -185,7 +169,7 @@ class EventObs:
     kind: str                   # ok / floor / cooldown / weak
     q: np.ndarray               # P(col 0..9)
     pi: float                   # 本物の打鍵である確率
-    arrive: Optional[int] = None   # デコーダへ渡す frame (None なら u)。Tier-2 の弱ピークは窓の後ろ側のイベントの u を入れる
+    arrive: Optional[int] = None    # デコーダへ渡す frame (None なら u)。Tier-2 の弱ピークは窓の後ろ側の採用イベントの u
     strength: float = float("nan")
     cache: object = field(default=None, repr=False)
 
@@ -278,9 +262,14 @@ class Update:
 
 # ============================================================
 # 探索の中核
+#   score = w_l*log P_LM(キー | 状態, ctx) + w_e*log E(キー) + w_x*[log π (採用) | log(1-π) (スキップ)]
+#           + w_t*log f_gap(採用間隔) + w_g*log μ(ゴースト)
+#   E(x) = Σ_c M[x,c] * q(c) / prior(c)^kappa_p     (列確率 q を尤度比にして文字尤度へ)
 # ============================================================
 class BeamCore:
-    def __init__(self, lm, cfg: DecoderConfig, automaton: Optional[KeyAutomaton] = None, M=None, letter_prior=None):
+    def __init__(self, lm, cfg: DecoderConfig, automaton: Optional[KeyAutomaton] = None, M=None, letter_prior=None,
+                 expand_cache: Optional[dict] = None):
+        """expand_cache: (状態, ctx) -> 遷移 のキャッシュ。同じ (lm, 綴り表) のデコーダ間で共有してよい"""
         self.lm, self.cfg = lm, cfg
         self.A = automaton if automaton is not None else KeyAutomaton()
         self.row_fn = lm.row_stream
@@ -297,9 +286,8 @@ class BeamCore:
             self.col_prior = np.maximum(cp / cp.sum(), cfg.col_prior_floor)
         else:
             self.col_prior = None
-        self.tempo = cfg.tempo0
         self._tag = object()
-        self._xc: Dict = {}
+        self._xc: Dict = expand_cache if expand_cache is not None else {}
         self._n_idx, self._n_w = self.A.ent[self.A.n_node]      # 'n' で始まるモーラ (終端の「ん」の確率用)
 
     # ---------- 基本部品 ----------
@@ -333,31 +321,13 @@ class BeamCore:
             self._xc[key] = v
         return v
 
-    def log_gap(self, g, types) -> float:
-        """採用間隔 g [F] の対数密度。types = 区間ごとの種別 (True=モーラ先頭 / False=途中) のタプル。
-        len(types) = 間に挟む欠落打鍵の数 + 1。複数区間の和は Gamma の和 (平均・分散を合わせた Gamma で近似)"""
+    def log_gap(self, g, n=1) -> float:
+        """採用間隔 g [F] の対数密度。n = 間に挟むゴースト数 + 1 (Gamma の和は形状を n 倍にするだけ)"""
         cfg = self.cfg
         gg = max(float(g), 0.5)
-        n = len(types)
-        if cfg.gap_typed:
-            sp = self.tempo / cfg.tempo0
-            mu = var = eps = lam = 0.0
-            for is_start in types:
-                if is_start:
-                    k, mean, e, l = cfg.kappa_s, cfg.mean_s, cfg.eps_s, cfg.lam_s
-                else:
-                    k, mean, e, l = cfg.kappa_c, cfg.mean_c, cfg.eps_c, cfg.lam_c
-                mean *= sp
-                mu += mean
-                var += mean * mean / k
-                eps += e
-                lam += l
-            shape, theta = mu * mu / var, var / mu
-            eps, lam = min(eps, 0.9), lam / n
-        else:
-            theta = self.tempo / cfg.kappa_gap
-            shape = n * cfg.kappa_gap
-            eps, lam = cfg.eps_pause, cfg.lam_pause
+        theta = cfg.tempo0 / cfg.kappa_gap
+        shape = n * cfg.kappa_gap
+        eps, lam = cfg.eps_pause, cfg.lam_pause
         lg = (shape - 1.0) * math.log(gg) - gg / theta - shape * math.log(theta) - math.lgamma(shape)
         terms = [math.log(max(1.0 - eps - cfg.eps_burst, 1e-6)) + lg,
                  math.log(max(eps, 1e-6)) + math.log(lam) - lam * gg]
@@ -365,22 +335,7 @@ class BeamCore:
             terms.append(math.log(cfg.eps_burst) - math.log(cfg.burst_len))
         mx = max(terms)
         lse = mx + math.log(sum(math.exp(x - mx) for x in terms))
-        return lse + math.log(self.tempo) if cfg.gap_ref else lse
-
-    def observe_interval(self, d):
-        cfg = self.cfg
-        if cfg.tempo_lo <= d <= cfg.tempo_hi_mult * self.tempo:
-            self.tempo += cfg.tempo_alpha * (d - self.tempo)
-
-    def tempo_from_best(self, h: Hyp, pos: int):
-        """オフライン用: 最良仮説がこのステップで採用した打鍵と、その直前の採用 (ゴーストを挟まない) の間隔でテンポを更新"""
-        n = h.node
-        if n is None or n.pos != pos or n.ghost:
-            return
-        p = n.parent
-        if p is None or p.done or p.ghost:
-            return
-        self.observe_interval(n.t - p.t)
+        return lse + math.log(cfg.tempo0) if cfg.gap_ref else lse
 
     # ---------- 1 イベント分の探索 ----------
     def step(self, beam: List[Hyp], ev: EventObs, pos: int) -> List[Hyp]:
@@ -427,15 +382,14 @@ class BeamCore:
                         del nxt[cfg.ghost_keep:]
                     by_m.append(nxt)
             for m, prefs in enumerate(by_m):
+                if g is None:
+                    tm = 0.0
+                else:
+                    tm = gap_cache.get((g, m))
+                    if tm is None:
+                        tm = gap_cache[(g, m)] = wt * self.log_gap(g, m + 1)
+                base = tm + l_take
                 for sc, st, cx, gl in prefs:
-                    if g is None:
-                        tm = 0.0
-                    else:
-                        types = (h.state[0] == S_B,) + tuple(x[1][0] == S_B for x in gl)
-                        tm = gap_cache.get((g, types))
-                        if tm is None:
-                            tm = gap_cache[(g, types)] = wt * self.log_gap(g, types)
-                    base = tm + l_take
                     for key, ki, st2, em, cx2, lp in self.expand(st, cx):
                         le = lE[ki]
                         if le < thr:
@@ -537,18 +491,17 @@ class BeamCore:
 # オフライン (一括)
 # ============================================================
 class BeamDecoder:
-    def __init__(self, lm, cfg: Optional[DecoderConfig] = None, automaton=None, M=None, letter_prior=None):
+    def __init__(self, lm, cfg: Optional[DecoderConfig] = None, automaton=None, M=None, letter_prior=None,
+                 expand_cache=None):
         self.cfg = cfg or DecoderConfig()
-        self.core = BeamCore(lm, self.cfg, automaton, M, letter_prior)
+        self.core = BeamCore(lm, self.cfg, automaton, M, letter_prior, expand_cache)
 
     def decode(self, events: Sequence[EventObs]) -> DecodeResult:
         core = self.core
-        core.tempo = self.cfg.tempo0
         evs = sorted(events, key=lambda e: (e.t, e.eid))
         beam = [core.init_hyp()]
         for pos, ev in enumerate(evs):
             beam = core.step(beam, ev, pos)
-            core.tempo_from_best(beam[0], pos)
         best = None
         for h in beam:
             sc, tail, ok = core.finish(h)
@@ -562,6 +515,8 @@ class BeamDecoder:
 
 # ============================================================
 # リアルタイム (表示と確定の制御)
+#   release (表示): 事後確率 >= tau_show なら即表示 / そうでなければ wait_max まで待つ
+#   commit  (確定): ビーム内の収束 / 年齢 (r_max キー・a_max フレーム) / 休止 (p_flush) で確定。確定は表示済みの範囲まで
 # ============================================================
 class _Slot:
     __slots__ = ("ev", "arrive", "released", "snap")
@@ -571,13 +526,13 @@ class _Slot:
 
 
 class RealtimeDecoder:
-    def __init__(self, lm, cfg: Optional[DecoderConfig] = None, automaton=None, M=None, letter_prior=None):
+    def __init__(self, lm, cfg: Optional[DecoderConfig] = None, automaton=None, M=None, letter_prior=None,
+                 expand_cache=None):
         self.cfg = cfg or DecoderConfig()
-        self.core = BeamCore(lm, self.cfg, automaton, M, letter_prior)
+        self.core = BeamCore(lm, self.cfg, automaton, M, letter_prior, expand_cache)
         self.reset()
 
     def reset(self):
-        self.core.tempo = self.cfg.tempo0
         self.base: List[Hyp] = [self.core.init_hyp()]      # 確定済み位置のビーム
         self.slots: List[_Slot] = []                        # 未確定のイベント (時刻順) と、処理後のビームのスナップショット
         self.offset = 0                                     # slots[0] の絶対位置 (Node.pos と同じ座標)
@@ -587,8 +542,6 @@ class RealtimeDecoder:
         self.commit_t = NEG
         self.last_u: Optional[int] = None
         self.n_late = 0
-        self._ghost_seen = False
-        self._prev_ev_t: Optional[int] = None
         self._newly: List[int] = []
         self._prev_kana = ""
         self._sig = ("", 0, "")
@@ -697,13 +650,6 @@ class RealtimeDecoder:
         for nd in nodes:
             self.c_keys.append(KeyOut(nd.key, -1 if nd.ghost else nd.eid, nd.t, nd.ghost))
             self.c_text += romaji.ids_to_text(nd.emit)
-            if nd.ghost:
-                self._ghost_seen = True
-            else:
-                if self._prev_ev_t is not None and not self._ghost_seen:
-                    self.core.observe_interval(nd.t - self._prev_ev_t)     # テンポは確定済みの連続打鍵から推定
-                self._prev_ev_t = nd.t
-                self._ghost_seen = False
 
     def _do_commit(self, cut: Node):
         core = self.core
@@ -748,7 +694,6 @@ class RealtimeDecoder:
         self.slots = []
         self.c_state = B_STATE
         self.base = [Hyp(0.0, B_STATE, ctx, (NEG, NEG), None)]
-        self._prev_ev_t, self._ghost_seen = None, False
 
     def _make_update(self, now: int, force: bool = False) -> Optional[Update]:
         core = self.core
@@ -773,8 +718,9 @@ class RealtimeDecoder:
                       tentative_keys=t_keys, released=released, corrected=corrected)
 
 
-def run_stream(dec: RealtimeDecoder, events: Sequence[EventObs]) -> List[Update]:
-    """イベントを到着フレーム (arrive、無ければ u) の順に 1 フレームずつ流し、更新のあったフレームの Update を集める。最後に finalize"""
+def run_stream(dec: RealtimeDecoder, events: Sequence[EventObs], timings: Optional[Dict[str, list]] = None) -> List[Update]:
+    """イベントを到着フレーム (arrive、無ければ u) の順に 1 フレームずつ流し、更新のあったフレームの Update を集める。最後に finalize。
+    timings = {"push": [], "tick": []} を渡すと、push_events / tick の 1 回ごとの所要時間 [秒] を追記する"""
     dec.reset()
     sched = defaultdict(list)
     for ev in events:
@@ -786,7 +732,10 @@ def run_stream(dec: RealtimeDecoder, events: Sequence[EventObs]) -> List[Update]
     ups: List[Update] = []
     for now in range(t0, t1 + 1):
         evs = sched.get(now)
+        c0 = time.perf_counter()
         up = dec.push_events(evs, now) if evs else dec.tick(now)
+        if timings is not None:
+            timings["push" if evs else "tick"].append(time.perf_counter() - c0)
         if up is not None:
             ups.append(up)
     ups.append(dec.finalize(t1 + 1))
