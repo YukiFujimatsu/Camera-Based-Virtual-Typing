@@ -115,10 +115,6 @@ def normalize_key(raw):
     return ALIAS.get(k, k)
 
 
-def lane_is_screen_left(j):
-    return j <= 5
-
-
 IGNORE_KEYS = {"enter", "backspace", "space", "shift", "capslock", "tab", "ctrl", "alt", "minus"}
 
 # キー -> 許容する物理キー列 (上段・下段のキーは隣り合う 2 列のどちらでも正解とみなす)
@@ -291,11 +287,6 @@ def _pack_events(events, thr_default=1.0):
     return cols, scores, thr, n_pk, cd
 
 
-def col_probs(ev, params=None, thr_default=1.0):
-    """1 イベント -> P(col) (長さ10 の ndarray)。cands は to_col 済みの物理列であること"""
-    return col_probs_batch(*_pack_events([ev], thr_default), p=params)[0]
-
-
 def attach_col_probs(events, params=None, thr_default=1.0):
     """各 KeyEvent に p_col (list[10]) と p_entropy を付与して返す (in-place)"""
     if not events:
@@ -319,11 +310,6 @@ def key_col_matrix(lane_map=TOLERANT_LANE_MAP, n_cols=N_COLS, extra=None):
         cs = [c for c in m[k] if c < n_cols]
         M[i, cs] = 1.0 / len(cs)
     return keys, M
-
-
-def char_emission(q, M):
-    """文字ごとのエミッション尤度 E(x) = Σ_c M[x,c]·q(c)。q: (10,) -> (n_keys,) / (T,10) -> (T,n_keys)"""
-    return np.asarray(q) @ M.T
 
 
 # ==========================================
