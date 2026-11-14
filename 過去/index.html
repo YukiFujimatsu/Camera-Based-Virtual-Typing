@@ -4,20 +4,36 @@
     <meta charset="UTF-8">
     <title>Keystroke Visual Sync Collector</title>
     <style>
-        body { font-family: monospace; background: #121212; color: #e0e0e0; padding: 20px; }
+        body { font-family: sans-serif, monospace; background: #121212; color: #e0e0e0; padding: 20px; }
         
-        /* 【変更点】画面下部（右下）に固定配置 */
+        /* 右下に固定配置の発光マーカー */
         #sync-target {
             position: fixed; 
-            bottom: 0;           /* 下端に固定 */
-            right: 0;            /* 右端に固定 */
-            width: 150px;        /* 認識しやすいように少しサイズを拡大 */
+            bottom: 0;
+            right: 0;
+            width: 150px;
             height: 150px;
             background-color: #000000; 
             border: 2px solid #333; 
             z-index: 9999;
         }
         .flash-active { background-color: #FFFFFF !important; }
+
+        /* ↓↓↓ 追加：お手本文章を表示するエリア ↓↓↓ */
+        #prompt-box {
+            width: 80%;
+            background: #222;
+            border: 1px solid #444;
+            padding: 10px;
+            margin-top: 20px;
+        }
+
+        #prompt-list {
+            margin: 0;
+            font-size: 18px;        /* 撮影中に読みやすいよう大きめの文字サイズ */
+            color: #ffffff;
+        }
+        /* ↑↑↑ ここまで ↑↑↑ */
         
         #type-area { 
             width: 80%; 
@@ -27,6 +43,8 @@
             background: #222; 
             color: #fff; 
             border: 1px solid #444; 
+            padding: 10px;
+            box-sizing: border-box;
         }
         button { padding: 12px 24px; margin-top: 15px; cursor: pointer; font-weight: bold; font-size: 16px; }
     </style>
@@ -36,7 +54,22 @@
 
     <h2>Keystroke Sync Data Collector</h2>
     <p>キーボードを入力すると画面右下の黒枠が発光し、高精度ログが記録されます。</p>
-    <textarea id="type-area" placeholder="ここにタイピングを行ってください..."></textarea><br>
+
+    <!-- ================================================================== -->
+    <!-- ↓↓↓ ここに打つ文章を直接書き込んでください（1文ごとに <li>〜</li>） ↓↓↓ -->
+    <!-- ================================================================== -->
+    <div id="prompt-box">
+        <ol id="prompt-list">
+            <li>夢は我々の性格の試金石である</li>
+            <li>彼女には輝かしい将来がある</li>
+            <li>私は彼女にお金を貸そうと申し出た</li>
+            <li>最近、吐き気を感じたことはありますか</li>
+            <li>ごゆっくりどうぞ。急ぐ必要はありません</li>
+        </ol>
+    </div>
+    <!-- ================================================================== -->
+
+    <textarea id="type-area" placeholder="ここにタイピングを行ってください...（文字キー a〜z のみ / BS・Space・Enter禁止）"></textarea><br>
     <button id="download-btn">ログをJSON出力</button>
 
     <script>
