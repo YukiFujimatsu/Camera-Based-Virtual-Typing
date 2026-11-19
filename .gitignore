@@ -130,4 +130,6 @@ app.*.symbols
 *.pth
 *.jpg
 
-*.npz
+*.npzdesktop.ini
+Thumbs.db
+.DS_Store
