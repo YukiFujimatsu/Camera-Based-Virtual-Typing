@@ -133,3 +133,5 @@ app.*.symbols
 *.npzdesktop.ini
 Thumbs.db
 .DS_Store
+hand_landmarker.task
+*.npz

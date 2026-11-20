@@ -45,14 +45,14 @@ flowchart LR
 ```
 
 ## 🧭 開発の経緯
-2026年8月17日に開始し、4世代のプロトタイプを経て、本リポジトリ（4号）を v1.0 として公開しました。各号の転換は、検証の結果をもとに判断しています。
+2026年8月17日に開始し、4世代のプロトタイプを経て、本リポジトリ（4号）を v1.0 として公開しました。各号の転換は、検証の結果をもとに判断しています。1〜3号のコードは、各号の最終コミットのタグから参照できます（学習済みモデルや撮影データは含みません）。
 
-| 号 | 期間 | 方式 | 次へ進んだ理由 |
-|:--|:--|:--|:--|
-| 1号 | 8/17–9/9 | MediaPipe の骨格 + 学習モデル | トラッキング映像が途切れがちな上、打鍵の衝撃が強すぎて骨格の推定が乱れたため、2号で Optical Flow に切り替えた |
-| 2号 | 9/9–9/14 | Optical Flow（レーン分割、Farneback 係数の最適化） | ある程度開発した段階で、打鍵のタイミングだけを MediaPipe に任せたほうが精度が上がると考え、3号のハイブリッドへ進んだ |
-| 3号 | 9/15–10/19 | MediaPipe + Optical Flow（モード A/B/C で切り替え） | MediaPipe と Flow の打鍵検出を比べたところ、Flow のほうが精度が良かったため、4号では Flow に一本化した |
-| **4号（本リポジトリ）** | **10/19–11/16** | **Optical Flow + 確率出力 + 逐次デコーダ（MediaPipe は校正のみ）** | **v1.0** |
+| 号 | 期間 | 方式 | 次へ進んだ理由 | コード |
+|:--|:--|:--|:--|:--|
+| 1号 | 8/17–9/9 | MediaPipe の骨格 + 学習モデル | トラッキング映像が途切れがちな上、打鍵の衝撃が強すぎて骨格の推定が乱れたため、2号で Optical Flow に切り替えた | [`prototype-1`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-1) |
+| 2号 | 9/9–9/14 | Optical Flow（レーン分割、Farneback 係数の最適化） | ある程度開発した段階で、打鍵のタイミングだけを MediaPipe に任せたほうが精度が上がると考え、3号のハイブリッドへ進んだ | [`prototype-2`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-2) |
+| 3号 | 9/15–10/19 | MediaPipe + Optical Flow（モード A/B/C で切り替え） | MediaPipe と Flow の打鍵検出を比べたところ、Flow のほうが精度が良かったため、4号では Flow に一本化した | [`prototype-3`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-3) |
+| **4号（本リポジトリ）** | **10/19–11/16** | **Optical Flow + 確率出力 + 逐次デコーダ（MediaPipe は校正のみ）** | **v1.0** | [`v1.0`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/v1.0) |
 
 ### 検出精度の推移（参考）
 
@@ -65,7 +65,7 @@ flowchart LR
 | 4号 | 検証011（11/2） | 列エラー率（dev） | 30.32% |
 | 4号 | 検証015（11/15） | 列エラー率（test、新規撮影の4本） | 45.4%（動画ごとに 41.6–49.7%） |
 
-1号はテキスト補正がなく、列ではなくキーを直接判別していたため、2号以降とは指標が異なります。2号以降の列エラー率は、評価に使った動画と条件が号ごとに異なる参考値です。4号の dev は、最適化にも使った動画での値です。
+1号はテキスト補正がなく、列ではなくキーを直接判別していたため、2号以降とは指標が異なります。2号以降の列エラー率は、評価に使った動画と条件が号ごとに異なる参考値です。4号の dev は、最適化にも使った動画での値です。出典は、1〜3号が各タグ時点のコード、4号の検証011 がコミット履歴、検証015 が [`experiments/015/`](experiments/015/) です。
 
 <details>
 <summary>3号のシステム図</summary>
@@ -132,43 +132,42 @@ flowchart LR
 - **リーク対策**: 言語モデルの学習コーパスから、入力文（dev・入力候補）と8-gramが重なる文を除外しています。
 
 ## 📂 ディレクトリ構成
-spatial-keyboard-poc/
-├── README.md
+```text
+├── core.py                         # 上流: 校正・オプティカルフロー・打鍵検出・確率モデル
+├── romaji.py                       # ローマ字オートマトン
+├── kana_lm.py                      # かなモーラ n-gram 言語モデル
+├── decoder.py                      # ビームサーチ復号・表示/確定制御
+├── decoder_eval.py                 # デコーダ評価（ベースライン・ablation・ブートストラップ）
+├── notebooks/
+│   ├── 01_prepare_corpus.ipynb     # Tatoeba から学習コーパスを作成
+│   ├── 02_build_lm.ipynb           # 言語モデルの構築
+│   ├── 03_generate_gt.ipynb        # 動画とキー入力ログから正解データを生成
+│   ├── 04_evaluate.ipynb           # 上流（打鍵検出）の評価
+│   ├── 05_optimize.ipynb           # 上流パラメータの最適化（Optuna）
+│   ├── 06_calibrate_emission.ipynb # 列確率モデルの校正
+│   ├── 07_calibrate_exist.ipynb    # 存在確率モデルの校正
+│   ├── 08_evaluate_decoder.ipynb   # デコーダの評価（下記の結果表）
+│   └── 09_diagnosis.ipynb          # v1.0 の結果の分析
+├── data/                           # 入力文のリスト（typed_dev.txt, typing_candidates.txt）
+├── tools/
+│   └── index.html                  # 撮影用のキー入力ログ記録ページ
+├── experiments/
+│   ├── README.md                   # 検証の索引・却下した改善案
+│   └── 015/                        # v1.0 の評価ログ（デコーダ: 001–006、上流: 003–006）
 ├── LICENSE
 ├── requirements.txt
-├── .gitignore
-├── core.py                        # 上流: 校正・オプティカルフロー・打鍵検出・確率モデル
-├── romaji.py                      # ローマ字オートマトン
-├── kana_lm.py                     # かなモーラ n-gram 言語モデル
-├── decoder.py                     # ビームサーチ復号・表示/確定制御
-├── decoder_eval.py                # デコーダ評価
-├── notebooks/                     # 番号は README の使い方の順
-│   ├── 01_prepare_corpus.ipynb
-│   ├── 02_build_lm.ipynb
-│   ├── 03_generate_gt.ipynb
-│   ├── 04_evaluate.ipynb
-│   ├── 05_optimize.ipynb
-│   ├── 06_calibrate_emission.ipynb
-│   ├── 07_calibrate_exist.ipynb
-│   ├── 08_evaluate_decoder.ipynb
-│   └── 09_diagnosis.ipynb
-├── data/
-│   ├── typed_dev.txt              # dev で入力した文（コーパスのリーク除外に使用）
-│   └── typing_candidates.txt      # 入力候補の文（同上）
-├── tools/
-│   └── index.html                 # 撮影用のキー入力ログ記録ページ
-└── experiments/
-    ├── README.md                  # 検証の索引 + 却下した上流改善案10件
-    ├── v1.0_report.txt            # save_report の出力（README の表の根拠）
-    └── 検証NNN(内容) - 値/ ...    # 4号の検証結果（名前はそのまま）
+└── README.md
+```
 
 ## 🛠 技術スタック
-- **Language**: Python 3.x
-- **Video / Vision**: OpenCV（Farneback オプティカルフロー）, MediaPipe（手の骨格。校正のみ）
-- **Language Model**: 自作のかなモーラ n-gram（Modified Kneser–Ney）, fugashi + unidic-lite（読みの付与）
-- **Optimization**: Optuna（上流パラメータ）, SciPy（確率モデルの校正）
-- **Data Analysis**: Pandas, NumPy
+- **Language**: Python 3.12
+- **Video / Vision**: OpenCV 4.9（Farneback オプティカルフロー）, MediaPipe（手の骨格。校正のみ）
+- **Language Model**: 自作のかなモーラ n-gram（Modified Kneser–Ney）, fugashi 1.5.1 + unidic-lite 1.0.8（読みの付与。フォールバックとして pykakasi にも対応）
+- **Optimization**: Optuna 3.6（上流パラメータ）, SciPy 1.13（確率モデルの校正）
+- **Data Analysis**: Pandas 2.3, NumPy 1.26
 - **Environment**: Jupyter Notebook
+
+版は `requirements.txt` で固定しています。
 
 ## 📈 評価結果
 
@@ -178,6 +177,7 @@ spatial-keyboard-poc/
 - **撮影条件**: dev・test とも、実キーボードで打鍵している様子を撮影し、キー入力ログを正解として使用。
 - **指標**: 文字誤り率（letter CER）= (置換 + 脱落 + 挿入) / 正解の文字数。a–z のみを対象とし、句読点は含みません。
 - **入力文**: Tatoeba の日本語文をローマ字で入力。
+- **詳細な出力**: [`experiments/015/`](experiments/015/) にあります。
 
 ### 方式の比較（letter CER、低いほど良い）
 
@@ -220,7 +220,7 @@ spatial-keyboard-poc/
 差が数 pt 以内の項目（p_spur、間隔モデル、ビーム幅 48）は、dev と test で符号が逆です。区別できないので、設定は変えていません。
 
 ## 🔍 限界と分析
-test が dev より約14pt 悪いのは、主に上流の見逃しによるものです。
+test が dev より約14pt 悪いのは、主に上流の見逃しによるものです（分析は [`notebooks/09_diagnosis.ipynb`](notebooks/09_diagnosis.ipynb)）。
 
 - **見逃しの主因は閾値未満**: ok のみの見逃し率は dev 12.5%、test 35.2% です。test の見逃し294件のうち91%が、フロー量が閾値に届かなかったものでした。クールダウンなどの遮断が原因のものは4%以下です。
 - **左小指（`a`、列0）の見逃し**: test で `a` の見逃し率は86%（105/122）で、test の見逃し全体の36%を占めます。001でも44%、撮影順に上がる傾向があります。他の列は dev 10% → test 28% です。
@@ -228,8 +228,8 @@ test が dev より約14pt 悪いのは、主に上流の見逃しによるも�
 - **004 は別の壊れ方**: 左手の外側3レーンが1レーンぶん左にずれて検出されています。校正時の key_pitch が他より約17%小さい（78.2、他は 94 前後）ことと整合しますが、原因の確認は未了です（仮説）。
 - **Tier-2 の存在確率はセッション依存**: 弱ピーク候補が本物である確率は、dev で17%、test で48%でした。存在確率は dev に合わせた値のままです。強さは col0 以外では真偽をよく分け（AUC 0.82）、col0 ではほとんど分けません（0.52–0.60）。
 - **ok のみに限るとデコーダは B2 に勝てない**: test で、ok のみのデコーダは 68.8% で B2（66.0%）より悪くなります。B2 に対する利得は、Tier-2 の弱ピークを使うことから来ています。弱ピークも使う B2 に相当する基準は未計測です。
-- **上流の改善案は10件を試し、採用は0件**: 閾値の引き上げ、クールダウンの探索、小指レーンの閾値低下などを検証し、最良でも誤りは2件減る程度でした（詳細は `検証/` と `memo.txt`）。
-- **評価の範囲**: 使用者は1名、撮影は2セッションです。いずれも実キーボードでの打鍵を撮影したデータで、キーのない机上での打鍵への一般化は検証していません。
+- **上流の改善案は10件を試し、採用は0件**: 閾値の引き上げ、クールダウンの探索、小指レーンの閾値低下などを検証し、最良でも誤りは2件減る程度でした（詳細は [`experiments/README.md`](experiments/README.md)）。
+- **評価の範囲**: 使用者は1名、撮影は2セッション（dev: 9/13、test: 11/14）です。いずれも実キーボードでの打鍵を撮影したデータで、キーのない机上での打鍵への一般化は検証していません。
 
 **将来課題**: Tier-2 に col0 以外だけ強さを効かせる再校正、列ごとの検出漏れ率を使った ghost の設定、セッションの振幅に追従する閾値、校正時の姿勢の統一、新しいセッションでの再検証、キーのない机上での打鍵での評価。
 
@@ -237,30 +237,30 @@ test が dev より約14pt 悪いのは、主に上流の見逃しによるも�
 評価用の動画は同梱していません。以下は、自分で撮影したデータで実行する手順です。
 
 ### 1. 環境構築
-1. `pip install -r requirements.txt` を実行します。
+1. Python 3.12 で動作確認しています。`pip install -r requirements.txt` を実行します。
 2. MediaPipe の [Hand Landmarker モデル](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker)（`hand_landmarker.task`）を取得し、リポジトリ直下に置きます。
 
 ### 2. 言語モデルの構築
 1. [Tatoeba](https://tatoeba.org/ja/downloads) の文データ（`jpn_sentences.tsv.bz2`）を取得して配置します。
-2. `prepare_corpus.ipynb` → `build_lm.ipynb` を順に実行します。192,521文（3,722,915トークン）の読み付きコーパスから、かなモーラ 5-gram が作られます。
+2. `notebooks/01_prepare_corpus.ipynb` → `02_build_lm.ipynb` を順に実行します。192,521文（3,722,915トークン）の読み付きコーパスから、かなモーラ 5-gram が作られます。
 
 ### 3. 撮影と正解データの生成
-1. `過去/index.html` をブラウザで開き、ページ内の `<ol>` に、打つ文を1文ずつ `<li>` で書き込みます。
+1. `tools/index.html` をブラウザで開き、ページ内の `<ol>` に、打つ文を1文ずつ `<li>` で書き込みます。
 2. 実キーボードで、文字キー a–z のみを使って打鍵している手元を、カメラ（30 fps）で撮影します（BS・Space・Enter は使いません）。キーを押すたびに、画面右下のマーカーが白く発光し、各キーの時刻が記録されます。
 3. 撮影後、ページの「ログをJSON出力」ボタンでキー入力ログ（`keystroke_log_*.json`）を保存します。
-4. 映像に写るマーカーの発光を検出し、ログの時刻と映像のフレームを対応づけて、各打鍵の正解を作ります（`generate_gt.ipynb`）。
+4. 映像に写るマーカーの発光を検出し、ログの時刻と映像のフレームを対応づけて、各打鍵の正解を作ります（`notebooks/03_generate_gt.ipynb`）。
 
 ### 4. 打鍵検出の評価と校正
-1. `evaluate.ipynb` を実行し、検出結果のログ（`log_*.csv`）を作成します。
-2. （任意）`optimize.ipynb`、`calibrate_emission.ipynb`、`calibrate_exist.ipynb` で、上流パラメータと確率モデルを校正します。
+1. `notebooks/04_evaluate.ipynb` を実行し、検出結果のログ（`log_*.csv`）を作成します。
+2. （任意）`05_optimize.ipynb`、`06_calibrate_emission.ipynb`、`07_calibrate_exist.ipynb` で、上流パラメータと確率モデルを校正します。
 
 ### 5. デコーダの評価
-`evaluate_decoder.ipynb` を実行すると、ベースライン比較、ablation、ブートストラップ区間が出力されます。結果の読み方は `診断.ipynb` にまとめています。
+`notebooks/08_evaluate_decoder.ipynb` を実行すると、ベースライン比較、ablation、ブートストラップ区間が出力されます。結果の読み方は `09_diagnosis.ipynb` にまとめています。
 
 ## 📊 データについて
 - **コーパス**: [Tatoeba](https://tatoeba.org/) の日本語文から学習コーパスを作成しています。Tatoeba の文は CC BY 2.0 FR で提供されています（帰属表示: Tatoeba contributors）。コーパス本体と言語モデルは同梱していません。「使い方 2」の手順で取得・生成してください。
-- **入力文リスト**: 評価で入力した文のリスト（`typed_dev.txt` など）には、Tatoeba の文が含まれています。上記の帰属表示のもとで収録しています。
-- **動画・キー入力ログ**: 個人の映像と記録のため、同梱していません。そのため、本リポジトリの評価結果の完全な再現はできません。
+- **入力文リスト**: 評価で入力した文のリスト（`data/typed_dev.txt` など）には、Tatoeba の文が含まれています。上記の帰属表示のもとで収録しています。
+- **動画・キー入力ログ**: 個人の映像と記録のため、同梱していません。そのため、本リポジトリの評価結果の完全な再現はできません。評価の出力（デコーダのログ、上流の評価結果）は [`experiments/015/`](experiments/015/) に収録しています。
 
 ## 🤖 AI 支援について
 開発の後半（2026年10月17日以降）から、コードの修正・設計に AI（Claude, Anthropic）を利用しました。特にテキスト補正デコーダ（`romaji.py`, `kana_lm.py`, `decoder.py`, `decoder_eval.py` と関連ノートブック）の設計・実装は、Claude の支援を受けています。コードの実行・検証・評価の判断は、すべて作者のローカル環境で行っており、Claude はコードを実行していません。撮影、正解データの作成、上流の打鍵検出の方式は作者が決めました。
