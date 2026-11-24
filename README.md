@@ -49,10 +49,10 @@ flowchart LR
 
 | 号 | 期間 | 方式 | 次へ進んだ理由 | コード |
 |:--|:--|:--|:--|:--|
-| 1号 | 8/17–9/9 | MediaPipe の骨格 + 学習モデル | トラッキング映像が途切れがちな上、打鍵の衝撃が強すぎて骨格の推定が乱れたため、2号で Optical Flow に切り替えた | [`prototype-1`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-1) |
-| 2号 | 9/9–9/14 | Optical Flow（レーン分割、Farneback 係数の最適化） | ある程度開発した段階で、打鍵のタイミングだけを MediaPipe に任せたほうが精度が上がると考え、3号のハイブリッドへ進んだ | [`prototype-2`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-2) |
-| 3号 | 9/15–10/19 | MediaPipe + Optical Flow（モード A/B/C で切り替え） | MediaPipe と Flow の打鍵検出を比べたところ、Flow のほうが精度が良かったため、4号では Flow に一本化した | [`prototype-3`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/prototype-3) |
-| **4号（本リポジトリ）** | **10/19–11/16** | **Optical Flow + 確率出力 + 逐次デコーダ（MediaPipe は校正のみ）** | **v1.0** | [`v1.0`](https://github.com/YukiFujimatsu/spatial-keyboard-poc/tree/v1.0) |
+| 1号 | 8/17–9/9 | MediaPipe の骨格 + 学習モデル | トラッキング映像が途切れがちな上、打鍵の衝撃が強すぎて骨格の推定が乱れたため、2号で Optical Flow に切り替えた | [`prototype-1`](https://github.com/YukiFujimatsu/Camera-Based-Virtual-Typing/tree/prototype-1) |
+| 2号 | 9/9–9/14 | Optical Flow（レーン分割、Farneback 係数の最適化） | ある程度開発した段階で、打鍵のタイミングだけを MediaPipe に任せたほうが精度が上がると考え、3号のハイブリッドへ進んだ | [`prototype-2`](https://github.com/YukiFujimatsu/Camera-Based-Virtual-Typing/tree/prototype-2) |
+| 3号 | 9/15–10/19 | MediaPipe + Optical Flow（モード A/B/C で切り替え） | MediaPipe と Flow の打鍵検出を比べたところ、Flow のほうが精度が良かったため、4号では Flow に一本化した | [`prototype-3`](https://github.com/YukiFujimatsu/Camera-Based-Virtual-Typing/tree/prototype-3) |
+| **4号（本リポジトリ）** | **10/19–11/16** | **Optical Flow + 確率出力 + 逐次デコーダ（MediaPipe は校正のみ）** | **v1.0** | [`v1.0`](https://github.com/YukiFujimatsu/Camera-Based-Virtual-Typing/tree/v1.0) |
 
 ### 検出精度の推移（参考）
 
