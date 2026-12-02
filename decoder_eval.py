@@ -1,19 +1,17 @@
-#!/usr/bin/env python
-# coding: utf-8
 """
-decoder_eval.py : デコーダ (decoder.py) の評価モジュール。実行は evaluate_decoder.ipynb から行う
+decoder_eval.py：デコーダ（decoder.py）の評価モジュール。実行は notebooks/08_evaluate_decoder.ipynb から行う
 
-入力 (EvalOptions.dir 内、動画ごと。上流 evaluate の出力を _001 / _002 付きで保存したもの)
-    log_events_{vid}.csv              全イベント (ok / floor / cooldown。p0..p9, p_spur 付き)
-    log_main_evaluation_{vid}.csv     DP アライメント (正解キー列・非文字キーの位置)
-    log_tier2_gap_queries_{vid}.csv   (任意) 間隔窓の弱ピーク候補 (p0..p9, p_exist 付き)
+入力（EvalOptions.dir 内、動画ごと。上流 evaluate の出力を _001 / _002 付きで保存したもの）
+    log_events_{vid}.csv              全イベント（ok / floor / cooldown。p0..p9, p_spur 付き）
+    log_main_evaluation_{vid}.csv     DP アライメント（正解キー列・非文字キーの位置）
+    log_tier2_gap_queries_{vid}.csv   （任意）間隔窓の弱ピーク候補（p0..p9, p_exist 付き）
 出力
-    log_decoder_keys_{vid}.csv / log_decoder_updates_{vid}.csv   (EvalOptions.dump_dir)
+    log_decoder_keys_{vid}.csv / log_decoder_updates_{vid}.csv   （EvalOptions.dump_dir）
 
-流れ: load_session -> report_header -> evaluate_all -> [bootstrap_cer / run_ablation / run_timing / error_breakdown] -> save_report
-方式: B0 (列だけ) / B1 (列 + 文字 unigram) / B2 (文字 4-gram) / offline / realtime。本番の経路は realtime
-注意: 001 は上流 flow の最適化に、002 は列確率・存在確率の校正に使われている。dev の数字は in-sample 寄り
-依存: numpy / pandas / tabulate、romaji.py / kana_lm.py / decoder.py (core.py は不要)
+流れ：load_session -> report_header -> evaluate_all -> [bootstrap_cer / run_ablation / run_timing / error_breakdown] -> save_report
+方式：B0（列だけ）/ B1（列 + 文字 unigram）/ B2（文字 4-gram）/ offline / realtime。本番の経路は realtime
+注意：001 は上流 flow の最適化に、002 は列確率・存在確率の校正に使われている。dev の数字は in-sample 寄り
+依存：numpy / pandas / tabulate、romaji.py / kana_lm.py / decoder.py（core.py は不要）
 """
 from __future__ import annotations
 
@@ -32,6 +30,7 @@ from romaji import L2I, LETTERS, KeyAutomaton, SpellTable
 from decoder import BeamDecoder, DecoderConfig, EventObs, RealtimeDecoder, default_M, load_M, run_stream
 from kana_lm import KanaLM
 
+# --- 1. 定数 ---
 WEAK_EID0 = 100000
 ALL_KINDS = ("ok", "floor", "cooldown", "weak")
 GT_ST = ("Correct", "Substitution", "Deletion")
@@ -42,37 +41,40 @@ L_OFF = "デコーダ offline (参考)"
 L_RT = "デコーダ realtime (表示・確定制御つき)"
 
 
-# ============================================================
-# 設定・レポート・セッション
-# ============================================================
+# --- 2. 設定・レポート・セッション ---
 @dataclasses.dataclass
 class EvalOptions:
-    dir: str = "."                  # ログ CSV のあるフォルダ
-    letter_only: bool = True        # 非文字キー (Space/Enter/Backspace/. など) に対応するイベントを除く (旧 001/002 用)
-    no_weak: bool = False           # True なら Tier-2 の弱ピークを使わない
-    no_baselines: bool = False      # True なら B0〜B2 を省く
-    nl_tol: int = 3                 # 非文字 GT の何フレーム以内のイベントを除くか
-    chunk_gap: int = 45             # 参照かなのチャンクを切る無打鍵フレーム数
-    compute_frames: int = 1         # 表示遅延に足す計算時間 [F]
-    dump_dir: str = "."             # log_decoder_*.csv の出力先
-    b2_max_lines: int = 200000      # B2 (文字 n-gram) の学習に使うコーパス行数の上限
+    """評価の設定。ログ CSV のあるフォルダ、letter-only 化の有無、Tier-2 / B0〜B2 を省くか、などを持つ"""
+    dir: str = "." # ログ CSV のあるフォルダ
+    letter_only: bool = True # 非文字キー（Space/Enter/Backspace/. など）に対応するイベントを除く（旧 001/002 用）
+    no_weak: bool = False # True なら Tier-2 の弱ピークを使わない
+    no_baselines: bool = False # True なら B0〜B2 を省く
+    nl_tol: int = 3 # 非文字 GT の何フレーム以内のイベントを除くか
+    chunk_gap: int = 45 # 参照かなのチャンクを切る無打鍵フレーム数
+    compute_frames: int = 1 # 表示遅延に足す計算時間 [F]
+    dump_dir: str = "." # log_decoder_*.csv の出力先
+    b2_max_lines: int = 200000 # B2（文字 n-gram）の学習に使うコーパス行数の上限
 
 
 class Report:
+    """print しながら行を溜めておき、あとでテキストファイルに保存するレポート"""
     def __init__(self):
         self.lines: List[str] = []
 
     def say(self, s=""):
+        """1 行を表示し、レポートにも溜める"""
         print(s)
         self.lines.append(str(s))
 
     def save(self, path):
+        """溜めた行を UTF-8 のテキストファイルに書き出す"""
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(self.lines) + "\n")
 
 
 @dataclasses.dataclass
 class Session:
+    """評価 1 回分の状態。設定・LM・M・綴り表・動画データ・Factory・採点結果（per / lat_all）・レポートをまとめて持つ"""
     opt: EvalOptions
     dev: List[str]
     test: List[str]
@@ -89,28 +91,32 @@ class Session:
 
     @property
     def vids(self) -> List[str]:
+        """dev + test の動画 ID"""
         return self.dev + self.test
 
     def say(self, s=""):
+        """レポートに 1 行出す（Report.say に渡す）"""
         self.rep.say(s)
 
 
-# ============================================================
-# 小道具
-# ============================================================
+# --- 3. 小道具 ---
 def tbl(rows) -> str:
+    """辞書のリストを Markdown の表にする（数値に見える文字列も変換せずそのまま出す）"""
     return pd.DataFrame(rows).to_markdown(index=False, disable_numparse=True)
 
 
 def _is_letter(k) -> bool:
+    """k が a-z の 1 文字か"""
     return isinstance(k, str) and len(k) == 1 and "a" <= k <= "z"
 
 
 def select(events, kinds):
+    """種別が kinds に入るイベントだけ残す"""
     return [e for e in events if e.kind in kinds]
 
 
 def edit_dist(ref, hyp) -> int:
+    """編集距離（Levenshtein 距離）。ref と hyp は文字列でもリストでもよい"""
     n, m = len(ref), len(hyp)
     if n == 0:
         return m
@@ -128,7 +134,7 @@ def edit_dist(ref, hyp) -> int:
 
 
 def edit_align(ref, hyp):
-    """Levenshtein の対応づけ。[(op, ref 添字, hyp 添字)], op = M(一致) / S(置換) / D(脱落) / I(挿入)。無い側は -1"""
+    """Levenshtein の対応づけ。[(op, ref 添字, hyp 添字)], op = M（一致）/ S（置換）/ D（脱落）/ I（挿入）。無い側は -1"""
     n, m = len(ref), len(hyp)
     D = [list(range(m + 1))]
     for i in range(1, n + 1):
@@ -157,6 +163,7 @@ def edit_align(ref, hyp):
 
 
 def counts_of(ops):
+    """ops から（置換, 脱落, 挿入, 一致）の数を返す"""
     c = Counter(op for op, _, _ in ops)
     return c["S"], c["D"], c["I"], c["M"]
 
@@ -165,6 +172,7 @@ _MORAS = set(romaji.MORAS)
 
 
 def mora_tokens(s: str) -> List[str]:
+    """かな文字列をモーラ列に分ける。2 文字のモーラ（きゃ など）を優先し、それ以外は 1 文字ずつ"""
     out, i = [], 0
     while i < len(s):
         two = s[i:i + 2]
@@ -178,12 +186,12 @@ def mora_tokens(s: str) -> List[str]:
 
 
 def reference_kana(A: KeyAutomaton, chunks) -> str:
-    """打鍵した文 (正解のキー列) の読み。LM なしの寛容パースで、構文に当てはまらない文字は文字のまま残る"""
+    """打鍵した文（正解のキー列）の読み。LM なしの寛容パースで、構文に当てはまらない文字は文字のまま残る"""
     return "".join(A.parse_lenient(c) for c in chunks)
 
 
 def letter_unigram(lm, table: SpellTable) -> np.ndarray:
-    """LM のモーラ unigram から文字 (a-z) の出現頻度を作る (B0 / B1 / 列の事前確率用)"""
+    """LM のモーラ unigram から文字（a-z）の出現頻度を作る（B0 / B1 / 列の事前確率用）"""
     p = np.asarray(lm.uni, float)
     f = np.zeros(26)
     for m in romaji.MORAS:
@@ -196,10 +204,9 @@ def letter_unigram(lm, table: SpellTable) -> np.ndarray:
     return f / f.sum()
 
 
-# ============================================================
-# 文字 n-gram (B2: オートマトンを使わない基準)
-# ============================================================
+# --- 4. 文字 n-gram（B2：オートマトンを使わない基準） ---
 def kana_to_keys(toks, table: SpellTable) -> str:
+    """モーラ列を、各モーラの主綴り（重み最大）の打鍵列にする。「ん」は nn か n、促音は次の子音の 1 文字を重ねる"""
     first = lambda m: max(table.spell[m], key=lambda kw: kw[1])[0]
     out, n = [], len(toks)
     for i, t in enumerate(toks):
@@ -224,6 +231,7 @@ class LetterNgram:
         self._cache = {}
 
     def fit(self, strings):
+        """文字列のリストから n-gram の出現数を数える（文頭は ^ で埋める）"""
         o = self.order
         for s in strings:
             seq = "^" * (o - 1) + s
@@ -232,6 +240,7 @@ class LetterNgram:
                     self.cnt[k][seq[i - k:i]][seq[i]] += 1
 
     def row(self, ctx: str) -> np.ndarray:
+        """文脈 ctx の次に来る文字（a-z）の確率 26 個を、Witten-Bell 補間で求める。文脈ごとにキャッシュする"""
         ctx = ("^" * (self.order - 1) + ctx)[len(ctx):] if len(ctx) < self.order - 1 else ctx[len(ctx) - (self.order - 1):]
         r = self._cache.get(ctx)
         if r is not None:
@@ -252,6 +261,7 @@ class LetterNgram:
 
 
 def build_letter_ngram(path, table, max_lines, order=4):
+    """かなコーパス（1 文 1 行）から、B2 用の文字 n-gram を作る。使うのは max_lines 行まで"""
     ng = LetterNgram(order)
     strs = []
     with open(path, encoding="utf-8") as f:
@@ -266,26 +276,28 @@ def build_letter_ngram(path, table, max_lines, order=4):
     return ng
 
 
-# ============================================================
-# データ読み込み / letter-only 化
-# ============================================================
+# --- 5. データ読み込み / letter-only 化 ---
 @dataclasses.dataclass
 class VideoData:
+    """動画 1 本分の評価データ。イベント列と、正解の文字キー列・打鍵フレーム・チャンク（≒ 文）"""
     vid: str
     events: List[EventObs]
-    gt_keys: str                # 正解の文字キー列 (a-z のみ)
+    gt_keys: str # 正解の文字キー列（a-z のみ）
     gt_frames: List[int]
-    gt_chunks: List[str]        # 無打鍵区間・非文字キーで区切った正解キー列 (≒ 1 文)
+    gt_chunks: List[str] # 無打鍵区間・非文字キーで区切った正解キー列（≒ 1 文）
     info: Dict
 
 
 def _read(path):
+    """CSV を読む。無ければ、保存し直す手順を添えた FileNotFoundError にする"""
     if not os.path.exists(path):
         raise FileNotFoundError(f"{path} がありません (上流 evaluate の出力を動画ごとに _001 のように保存してください)")
     return pd.read_csv(path)
 
 
 def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
+    """動画 vid のログ 3 種を読み、イベント列（採用・遮断・Tier-2 の弱ピーク）と正解を VideoData にまとめる。
+    letter_only なら、非文字キーに対応するイベントを除く"""
     d = opt.dir
     ev_df = _read(os.path.join(d, f"log_events_{vid}.csv"))
     me = _read(os.path.join(d, f"log_main_evaluation_{vid}.csv"))
@@ -294,7 +306,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
     ok_t = np.array([p[0] for p in ok_pairs])
     ok_u = np.array([p[1] for p in ok_pairs])
 
-    # --- Tier-2 弱ピーク: 窓の後ろ側の採用イベントが届いた時点で問い合わせ結果が届く ---
+    # ---- Tier-2 弱ピーク：窓の後ろ側の採用イベントが届いた時点で問い合わせ結果が届く ----
     p_t2 = os.path.join(d, f"log_tier2_gap_queries_{vid}.csv")
     if not opt.no_weak and os.path.exists(p_t2):
         q = pd.read_csv(p_t2)
@@ -314,7 +326,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
     elif not opt.no_weak:
         print(f"[{vid}] 警告: {p_t2} がありません → Tier-2 弱ピークなしで評価します")
 
-    # --- 正解 (文字キーのみ) / 非文字キーの位置 / 対応づけ済みイベント ---
+    # ---- 正解（文字キーのみ）/ 非文字キーの位置 / 対応づけ済みイベント ----
     st = me["Status"].astype(str)
     key = me["GT_Key"].astype(str).str.lower()
     fr = pd.to_numeric(me["GT_Frame"], errors="coerce").fillna(-1).astype(int)
@@ -360,7 +372,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
 
 
 def pool_recall(vd: VideoData, M: np.ndarray, tol=3):
-    """正解打鍵ごとに ±tol F にイベントがあり、その Top-1 / Top-2 列に正解があるか (プール別の到達上限)"""
+    """正解打鍵ごとに ±tol F にイベントがあり、その Top-1 / Top-2 列に正解があるか （プール別の到達上限）"""
     evs = sorted(vd.events, key=lambda e: (e.t, e.eid))
     ts = np.array([e.t for e in evs])
     tops = [np.argsort(-e.q)[:2] for e in evs]
@@ -385,9 +397,7 @@ def pool_recall(vd: VideoData, M: np.ndarray, tol=3):
     return rows
 
 
-# ============================================================
-# デコーダの組み立て・実行
-# ============================================================
+# --- 6. デコーダの組み立て・実行 ---
 class Factory:
     """lm / 綴り表 / M を固定し、DecoderConfig だけ差し替えてデコーダを作る。(状態, ctx) の展開キャッシュは共有する"""
 
@@ -396,25 +406,30 @@ class Factory:
         self.A = KeyAutomaton(table)
         self.prior = letter_unigram(lm, table)
         self._xc: Dict = {}
-        self.base = self.offline(cfg).core      # B1 / B2 が文字尤度 logE を借りる
+        self.base = self.offline(cfg).core # B1 / B2 が文字尤度 logE を借りる
 
     def offline(self, cfg):
+        """オフライン（一括）デコーダを作る"""
         return BeamDecoder(self.lm, cfg, self.A, self.M, self.prior, self._xc)
 
     def realtime(self, cfg):
+        """リアルタイムデコーダを作る"""
         return RealtimeDecoder(self.lm, cfg, self.A, self.M, self.prior, self._xc)
 
     def clear(self):
+        """展開キャッシュと LM のキャッシュを空にする（処理時間を冷スタートで測るため）"""
         self._xc.clear()
         self.lm.clear_cache()
 
 
 def decode_offline(fac, cfg, events):
+    """オフラインでデコードし、キー列・かな・キーの dict にする"""
     r = fac.offline(cfg).decode(events)
     return dict(key_string=r.key_string, text=r.text, keys=r.keys)
 
 
 def decode_realtime(fac, cfg, events):
+    """run_stream でリアルタイムにデコードし、最終の確定結果・各更新・処理時間・期限超過で捨てた数を dict で返す"""
     dec = fac.realtime(cfg)
     timings = {"push": [], "tick": []}
     ups = run_stream(dec, events, timings)
@@ -425,6 +440,7 @@ def decode_realtime(fac, cfg, events):
 
 
 def decode_b0(ok_events, M, prior):
+    """B0：各イベントの Top-1 列に属する文字のうち、文字 unigram が最大のものを選ぶ（LM なし）"""
     out = []
     for ev in sorted(ok_events, key=lambda e: (e.t, e.eid)):
         c = int(np.argmax(ev.q))
@@ -433,6 +449,7 @@ def decode_b0(ok_events, M, prior):
 
 
 def decode_b1(ok_events, core, prior):
+    """B1：各イベントで、文字尤度 logE に文字 unigram の対数を足して最大の文字を選ぶ"""
     lp = np.log(prior)
     out = []
     for ev in sorted(ok_events, key=lambda e: (e.t, e.eid)):
@@ -441,6 +458,7 @@ def decode_b1(ok_events, core, prior):
 
 
 def decode_b2(ok_events, core, ng: LetterNgram, beam=24, lam=1.0):
+    """B2：文字尤度 logE に文字 n-gram を足したビーム探索（オートマトンは使わない）"""
     hyps = [(0.0, "")]
     for ev in sorted(ok_events, key=lambda e: (e.t, e.eid)):
         lE = core.logE(ev)
@@ -460,10 +478,9 @@ def decode_b2(ok_events, core, ng: LetterNgram, beam=24, lam=1.0):
     return hyps[0][1] if hyps else ""
 
 
-# ============================================================
-# 採点・集計
-# ============================================================
+# --- 7. 採点・集計 ---
 def score(vd: VideoData, key_string: str, text: str, A: KeyAutomaton) -> dict:
+    """打鍵列 key_string とかな text を、正解（打鍵列・参照かな）と比べて採点する。letter CER・かな CER・S/D/I の数・対応づけ ops を返す"""
     ops = edit_align(vd.gt_keys, key_string)
     s, d, i, _ = counts_of(ops)
     n = len(vd.gt_keys)
@@ -474,6 +491,7 @@ def score(vd: VideoData, key_string: str, text: str, A: KeyAutomaton) -> dict:
 
 
 def pooled(scs) -> dict:
+    """動画ごとの採点結果を、誤り数と打鍵数の合計から合算する（CER は動画の平均ではなく合算値）"""
     n, err = sum(s["n"] for s in scs), sum(s["err"] for s in scs)
     kn, kerr = sum(s["kn"] for s in scs), sum(s["kerr"] for s in scs)
     return dict(n=n, S=sum(s["S"] for s in scs), D=sum(s["D"] for s in scs), I=sum(s["I"] for s in scs),
@@ -481,11 +499,13 @@ def pooled(scs) -> dict:
 
 
 def row_of(label, sc):
+    """方式ごとの採点結果を、表の 1 行（dict）にする"""
     return {"方式": label, "letter CER": f"{sc['cer']:.2%}", "S/D/I": f"{sc['S']}/{sc['D']}/{sc['I']}",
             "N": sc["n"], "かな CER": f"{sc['kcer']:.2%}"}
 
 
 def adoption_rows(ops, keys, kind_of):
+    """採用したキーを種別（ok / floor / cooldown / weak / ghost）ごとに数え、文字が一致した割合（適合率）を表の行にする"""
     st = defaultdict(lambda: [0, 0])
     for op, _gi, hj in ops:
         if hj < 0:
@@ -499,7 +519,7 @@ def adoption_rows(ops, keys, kind_of):
 
 
 def latency_by_kind(ups, events, compute):
-    """表示 (release) の遅延 [F] = release した frame - 打鍵フレーム t + 計算 compute。ゴーストは次の実イベントの表示時刻で測る"""
+    """表示（release）の遅延 [F] = release した frame - 打鍵フレーム t + 計算 compute。ゴーストは次の実イベントの表示時刻で測る"""
     kind_of = {e.eid: e.kind for e in events}
     rel = {}
     for u in ups:
@@ -519,6 +539,7 @@ def latency_by_kind(ups, events, compute):
 
 
 def latency_rows(lat_by):
+    """種別ごとの表示遅延の統計（平均・中央値・p95・最大・5F 以上の割合）を表の行にする"""
     rows = []
     for kd in ("ok", "floor", "cooldown", "weak", "ghost"):
         v = np.asarray(lat_by.get(kd, []), float)
@@ -530,7 +551,7 @@ def latency_rows(lat_by):
 
 
 def display_stats(ups):
-    """表示した文字が後で変わったか / 撤回されたか (ゴーストは eid=-1 なので対象外)"""
+    """表示した文字が後で変わったか / 撤回されたか（ゴーストは eid=-1 なので対象外）"""
     first, last, nchg, seen = {}, {}, defaultdict(int), 0
     for u in ups:
         cur = list(u.committed_keys[seen:]) + list(u.tentative_keys)
@@ -551,6 +572,7 @@ def display_stats(ups):
 
 
 def corrected_rows(ups):
+    """更新ごとに訂正した末尾の文字数の分布を、表の行と最大値で返す"""
     c = np.asarray([u.corrected for u in ups], int)
     rows = [{"訂正した末尾の文字数": lab, "更新数": int(m.sum()), "割合": f"{m.mean():.1%}"}
             for lab, m in (("0 (追記・無変化)", c == 0), ("1", c == 1), ("2", c == 2), ("3", c == 3), ("4 以上", c >= 4))]
@@ -558,6 +580,7 @@ def corrected_rows(ups):
 
 
 def ms_row(label, arr, budget_ms):
+    """秒の配列を ms にして、平均・p50・p95・p99・最大・予算超過の割合を表の行にする"""
     v = np.asarray(arr, float) * 1000.0
     if not len(v):
         return {"区分": label, "n": 0}
@@ -567,6 +590,7 @@ def ms_row(label, arr, budget_ms):
 
 
 def dump_keys(path, vd, ops, keys):
+    """正解と出力のキーの対応（ops）を CSV に書き出す"""
     kind_of = {e.eid: e.kind for e in vd.events}
     rows = []
     for op, gi, hj in ops:
@@ -581,16 +605,15 @@ def dump_keys(path, vd, ops, keys):
 
 
 def dump_updates(path, ups):
+    """リアルタイムデコーダの更新ごとの表示（確定済み・未確定・訂正数など）を CSV に書き出す"""
     pd.DataFrame([dict(now=u.now, committed=u.committed_text, tentative=u.tentative_text, corrected=u.corrected,
                        released=" ".join(map(str, u.released)), n_committed_keys=len(u.committed_keys))
                   for u in ups]).to_csv(path, index=False)
 
 
-# ============================================================
-# セッションの作成
-# ============================================================
+# --- 8. セッションの作成 ---
 def load_config(path) -> DecoderConfig:
-    """DecoderConfig の JSON (to_dict() の出力か、{"config": {...}})。未知のキーは無視する"""
+    """DecoderConfig の JSON（to_dict() の出力か、{"config": {...}}）。未知のキーは無視する"""
     with open(path, encoding="utf-8") as f:
         d = json.load(f)
     return DecoderConfig.from_dict(d.get("config", d))
@@ -599,7 +622,7 @@ def load_config(path) -> DecoderConfig:
 def load_session(dev, test, lm_path, opt=None, spell_path=None, M_path=None, config_path=None,
                  corpus_kana=None) -> Session:
     """dev = 重みを選ぶのに使った動画 / test = 設定を変えずに 1 回だけ評価する新規撮影分。
-    config_path=None なら DecoderConfig の既定値 (= 凍結した設定) を使う"""
+    config_path=None なら DecoderConfig の既定値（= 凍結した設定）を使う"""
     opt = opt or EvalOptions()
     cfg = load_config(config_path) if config_path else DecoderConfig()
     for w in cfg.warnings():
@@ -621,6 +644,7 @@ def load_session(dev, test, lm_path, opt=None, spell_path=None, M_path=None, con
 
 
 def report_header(S: Session):
+    """レポートの見出し（動画・letter-only・Tier-2 の有無・最悪表示遅延の設計値）を出す"""
     say = S.say
     say("=" * 72)
     say(f" デコーダ評価   dev {S.dev} / test {S.test or '-'}   letter-only={S.opt.letter_only}   Tier-2={'なし' if S.opt.no_weak else 'あり'}")
@@ -629,10 +653,10 @@ def report_header(S: Session):
     say("※ 001 は flow の最適化に、002 は列確率・存在確率の校正に使われているため、dev の数字は in-sample 寄り。真の汎化は test 動画で見る")
 
 
-# ============================================================
-# 評価
-# ============================================================
+# --- 9. 評価 ---
 def evaluate_video(S: Session, vid: str):
+    """動画 vid を B0〜B2・offline・realtime の各方式で採点し、表示遅延・安定性・訂正深さなどをレポートに出す。
+    方式別の採点結果と、種別ごとの表示遅延を返す"""
     vd, fac, cfg, ng, opt, say = S.vds[vid], S.fac, S.cfg, S.ng, S.opt, S.say
     A, events = fac.A, vd.events
     ok_ev = select(events, {"ok"})
@@ -680,7 +704,7 @@ def evaluate_video(S: Session, vid: str):
 
 
 def evaluate_all(S: Session):
-    """全動画 (dev + test) を評価し、方式別の合算表と所見まで出す。結果は S.per / S.lat_all に残る"""
+    """全動画（dev + test）を評価し、方式別の合算表と所見まで出す。結果は S.per / S.lat_all に残る"""
     S.per, S.lat_all = {}, defaultdict(list)
     for v in S.vids:
         S.per[v], lat = evaluate_video(S, v)
@@ -690,6 +714,7 @@ def evaluate_all(S: Session):
 
 
 def summarize(S: Session):
+    """方式別の letter CER（動画別・dev 合算・test 合算）と全動画の表示遅延を出し、目安の所見を付ける"""
     say, per, vids = S.say, S.per, S.vids
     say(f"\n{'=' * 72}\n 方式別の letter CER (動画別と合算)\n{'=' * 72}")
     rows = []
@@ -723,10 +748,9 @@ def summarize(S: Session):
     say("\n■ 所見 (目安)\n" + ("\n".join("  - " + n for n in notes) if notes else "  - 特記事項なし"))
 
 
-# ============================================================
-# 設定の影響を見る: sweep / ablation / 処理時間
-# ============================================================
+# --- 10. 設定の影響を見る：sweep / ablation / 処理時間 ---
 def _flat(events, v):
+    """ok イベントの存在確率 π を一定値 v に置き換える（p_spur を使わない場合の比較用）"""
     return [dataclasses.replace(e, pi=v, cache=None) if e.kind == "ok" else e for e in events]
 
 
@@ -756,7 +780,7 @@ def sweep(S: Session, overrides, vids=None, kinds=ALL_KINDS):
     S.say(tbl(rows))
 
 
-ABLATIONS = [   # (ラベル, 設定の差分, 使うイベント種別, p_spur を一定にするか)
+ABLATIONS = [ # (ラベル, 設定の差分, 使うイベント種別, p_spur を一定にするか)
     ("基準 (全イベント・全項)", {}, ALL_KINDS, False),
     ("プール: ok のみ", {}, ("ok",), False),
     ("プール: ok + Tier-2 (遮断なし)", {}, ("ok", "weak"), False),
@@ -775,6 +799,7 @@ ABLATIONS = [   # (ラベル, 設定の差分, 使うイベント種別, p_spur 
 
 
 def run_ablation(S: Session, vids=None):
+    """ABLATIONS の各条件で realtime デコードし、letter CER と基準との差を表にする"""
     vids = list(vids or S.vids)
     S.say(f"\n{'=' * 72}\n アブレーション (realtime デコード, letter CER。動画 {vids})\n{'=' * 72}")
     rows, base_cer = [], None
@@ -792,6 +817,7 @@ def run_ablation(S: Session, vids=None):
 
 
 def run_timing(S: Session, vids=None):
+    """動画ごとに、キャッシュを空にした 1 回目（冷）と 2 回目（温）で、push_events と tick の処理時間を測る"""
     vids = list(vids or S.vids)
     budget = 1000.0 / 30.0
     S.say(f"\n{'=' * 72}\n ステップ時間 (1 フレームの予算 {budget:.1f} ms @30fps。冷 = キャッシュを空にした 1 回目 / 温 = 2 回目)\n{'=' * 72}")
@@ -806,9 +832,7 @@ def run_timing(S: Session, vids=None):
     S.say("  ※ PC 上のデコーダ単体の時間で、光学フローの計算は含まない。p99 が予算を超える場合は beam_width を下げる")
 
 
-# ============================================================
-# 誤り分析 / 信頼区間 / デモ表示
-# ============================================================
+# --- 11. 誤り分析 / 信頼区間 / デモ表示 ---
 _KIND_PRI = {"ok": 0, "weak": 1, "cooldown": 2, "floor": 3}
 _S_LAB = {(True, True): "イベント列は正しく、出力も同じ列内 = 行の取り違え (LM の選択)",
           (True, False): "イベント列は正しいのに、別の列のキーを出力 = LM が観測に逆らった",
@@ -817,7 +841,7 @@ _S_LAB = {(True, True): "イベント列は正しく、出力も同じ列内 = �
 
 
 def error_breakdown(S: Session, vids=None, over=None, kinds=ALL_KINDS):
-    """realtime の最終出力の置換 (S)・脱落 (D)・挿入 (I) を原因別に数える (上流の限界とデコーダ側の誤りの切り分け)"""
+    """realtime の最終出力の置換（S）・脱落（D）・挿入（I）を原因別に数える（上流の限界とデコーダ側の誤りの切り分け）"""
     fac = S.fac
     cfg = dataclasses.replace(S.cfg, **(over or {}))
     M, A = fac.M, fac.A
@@ -884,7 +908,7 @@ def error_breakdown(S: Session, vids=None, over=None, kinds=ALL_KINDS):
 
 
 def chunk_errors(vd, ops):
-    """edit_align の ops を正解チャンク (≒ 1 文) ごとの (打鍵数, 誤り数) に集計する。挿入は直前の正解打鍵のチャンクに数える"""
+    """edit_align の ops を正解チャンク（≒ 1 文）ごとの (打鍵数, 誤り数) に集計する。挿入は直前の正解打鍵のチャンクに数える"""
     sizes = np.array([len(c) for c in vd.gt_chunks])
     ends = np.cumsum(sizes)
     errs = np.zeros(len(sizes))
@@ -898,7 +922,7 @@ def chunk_errors(vd, ops):
 
 
 def bootstrap_cer(S: Session, vids=None, labels=None, B=2000, seed=0):
-    """文 (正解チャンク) を単位にしたブートストラップ。方式ごとの CER の 95% 区間と、realtime との差の区間。evaluate_all の後に呼ぶ"""
+    """文（正解チャンク）を単位にしたブートストラップ。方式ごとの CER の 95% 区間と、realtime との差の区間。evaluate_all の後に呼ぶ"""
     vids = list(vids or S.test or S.dev)
     labels = list(labels or [l for l in S.per[vids[0]] if l != L_OFF])
     n = np.concatenate([chunk_errors(S.vds[v], S.per[v][labels[0]]["ops"])[0] for v in vids])
@@ -922,7 +946,7 @@ def bootstrap_cer(S: Session, vids=None, labels=None, B=2000, seed=0):
 
 
 def show_timeline(S: Session, vid: str, start_s: float = 0.0, max_rows: int = 60, fps: float = 30.0):
-    """realtime デコーダの表示が時間とともに移り変わる様子を出す (デモ用)。✎N = 直前の表示の末尾 N 文字を書き換えた"""
+    """realtime デコーダの表示が時間とともに移り変わる様子を出す （デモ用）。✎N = 直前の表示の末尾 N 文字を書き換えた"""
     d = decode_realtime(S.fac, S.cfg, S.vds[vid].events)
     ups = [u for u in d["ups"] if u.now / fps >= start_s][:max_rows]
     print(f"■ 動画 {vid}: 表示の移り変わり ({start_s:.1f}s 以降の先頭 {len(ups)} 更新。未確定の子音はローマ字のまま表示)")
@@ -932,5 +956,6 @@ def show_timeline(S: Session, vid: str, start_s: float = 0.0, max_rows: int = 60
 
 
 def save_report(S: Session, path="評価結果_decoder.txt"):
+    """溜めたレポートをテキストファイルに保存する"""
     S.rep.save(path)
     print(f"✅ レポートを '{path}' に保存しました。")
