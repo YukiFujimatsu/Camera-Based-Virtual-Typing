@@ -127,7 +127,7 @@ def _fit_len(lst, N):
 
 
 def build_model(seqs, N=5, min_counts=None, verbose=True):
-    """seqs: トークン id 列のリスト （BOS/EOS なし。to_ids() で作る） -> KanaLM"""
+    """seqs: トークン id 列のリスト（BOS/EOS なし。to_ids() で作る） -> KanaLM"""
     if not 1 <= N <= 7:
         raise ValueError("N は 1..7")
     mc = _fit_len(min_counts or [1] * N, N)
@@ -256,7 +256,7 @@ class KanaLM:
         return v
 
     def row(self, ctx):
-        """P(w | ctx) （長さ V、BOS=0、EOS を含む）。読み取り専用配列"""
+        """P(w | ctx)（長さ V、BOS=0、EOS を含む）。読み取り専用配列"""
         return self._memo(self._c_row, self.norm_ctx(ctx), self._row_raw)
 
     def row_stream(self, ctx):
@@ -282,7 +282,7 @@ def evaluate_lm(lm, seqs):
 
 
 def probe(lm, kana, topn=10):
-    """かな文字列の次に来るトークンの上位 [(トークン, 確率)] （連続入力用の分布）"""
+    """かな文字列の次に来るトークンの上位 [(トークン, 確率)]（連続入力用の分布）"""
     toks = romaji.kana_to_tokens(kana)
     if toks is None:
         raise ValueError(f"かなを解釈できません: {kana!r}")
@@ -335,7 +335,7 @@ def _pykakasi_reader(kks):
 
 
 def make_reader(kind="auto"):
-    """読み変換器 read(text) -> かな文字列 or None。kind: auto / fugashi / pykakasi / kana （入力がすでにかな）"""
+    """読み変換器 read(text) -> かな文字列 or None。kind: auto / fugashi / pykakasi / kana（入力がすでにかな）"""
     if kind == "kana":
         return lambda t: t
     tagger = None
@@ -425,7 +425,7 @@ def split_dev(seqs, dev_ratio=0.01, seed=0):
 
 
 def save_kana_text(seqs, path):
-    """読み変換後のひらがなを 1 文 1 行で書き出す （次回は make_reader('kana') で高速に読み込める）"""
+    """読み変換後のひらがなを 1 文 1 行で書き出す（次回は make_reader('kana') で高速に読み込める）"""
     with open(path, "w", encoding="utf-8") as f:
         for s in seqs:
             f.write(romaji.ids_to_text(romaji.tokens_to_ids(s)) + "\n")

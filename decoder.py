@@ -75,7 +75,7 @@ class DecoderConfig:
     w_e: float = 1.0 # 列確率 -> 文字尤度
     w_x: float = 1.0 # 存在確率
     w_t: float = 1.0 # 打鍵間隔
-    w_g: float = 1.0 # ゴースト (検出漏れ率)
+    w_g: float = 1.0 # ゴースト（検出漏れ率）
     gamma_e: float = 1.0 # logE の指数
     kappa_p: float = 1.0 # 列確率を列の事前確率で割る強さ（1.0 = 尤度比。0 だと全スキップに崩壊する）
     col_prior_floor: float = 0.02 # 列の事前確率の下限（まれな列で尤度比が暴れないように）

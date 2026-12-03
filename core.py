@@ -165,7 +165,7 @@ class KeyEvent(TypedDict, total=False):
 
 
 def _win_max(a, w):
-    """各行を前後 w フレームの最大値に置換 （w=0 はコピー）。w=1 は既存のピーク判定と同じ先読み1フレームで済む。"""
+    """各行を前後 w フレームの最大値に置換（w=0 はコピー）。w=1 は既存のピーク判定と同じ先読み1フレームで済む。"""
     out = a.copy()
     for s in range(1, w + 1):
         out[s:] = np.maximum(out[s:], a[:-s])
@@ -334,7 +334,7 @@ def _sigmoid(z):
 
 
 def exist_logit(F, w):
-    """z = b0 + Σ w_k f_k （w に無い特徴量は 0 扱い）。F: {名前: (n,) 配列}"""
+    """z = b0 + Σ w_k f_k（w に無い特徴量は 0 扱い）。F: {名前: (n,) 配列}"""
     n = len(next(iter(F.values()))) if F else 0
     z = np.full(n, float(w.get("b0", 0.0)))
     for k, v in F.items():
@@ -369,7 +369,7 @@ def exist_feats_t1(events):
 
 
 def tier2_context(cands, events, indep_tol=3):
-    """Tier-2 候補の文脈。evaluate の _cand_context と同じ定義 （校正に使う CSV と実行時で同じ特徴量にする）"""
+    """Tier-2 候補の文脈。evaluate の _cand_context と同じ定義（校正に使う CSV と実行時で同じ特徴量にする）"""
     blk = {h: [int(e["frame"]) for e in events if e.get("is_blocked", False) and e["hand"] == h] for h in ("R", "L")}
     acc = {h: [(int(e["frame"]), _top_col(e)) for e in events if not e.get("is_blocked", False) and e["hand"] == h]
            for h in ("R", "L")}
@@ -385,7 +385,7 @@ def tier2_context(cands, events, indep_tol=3):
 
 
 def exist_feats_t2(cands, ctx):
-    """Tier-2 候補の特徴量。cands と ctx は同じ長さ （校正時は同じ CSV 行を両方に渡してよい）"""
+    """Tier-2 候補の特徴量。cands と ctx は同じ長さ（校正時は同じ CSV 行を両方に渡してよい）"""
     F = {k: np.zeros(len(cands)) for k in EXIST_T2_FEATS}
     for j, (c, x) in enumerate(zip(cands, ctx)):
         F["c0"][j] = _top_col(c) == 0
@@ -521,7 +521,7 @@ def align_and_evaluate(gt_list, pred_list, ignored_list, lane_map=TOLERANT_LANE_
 
 
 def estimate_delay(peak_frames, gt_frames, lo=-2, hi=15):
-    """検出ピークと正解フレームのずれのヒストグラムから検出遅延を推定する （評価専用：正解が必要）。"""
+    """検出ピークと正解フレームのずれのヒストグラムから検出遅延を推定する（評価専用：正解が必要）。"""
     pf, gf = np.asarray(peak_frames), np.asarray(gt_frames)
     if len(pf) == 0 or len(gf) == 0:
         return 0

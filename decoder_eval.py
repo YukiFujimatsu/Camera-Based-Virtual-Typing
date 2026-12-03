@@ -372,7 +372,7 @@ def load_video(vid: str, cfg: DecoderConfig, opt: EvalOptions) -> VideoData:
 
 
 def pool_recall(vd: VideoData, M: np.ndarray, tol=3):
-    """正解打鍵ごとに ±tol F にイベントがあり、その Top-1 / Top-2 列に正解があるか （プール別の到達上限）"""
+    """正解打鍵ごとに ±tol F にイベントがあり、その Top-1 / Top-2 列に正解があるか（プール別の到達上限）"""
     evs = sorted(vd.events, key=lambda e: (e.t, e.eid))
     ts = np.array([e.t for e in evs])
     tops = [np.argsort(-e.q)[:2] for e in evs]
@@ -946,7 +946,7 @@ def bootstrap_cer(S: Session, vids=None, labels=None, B=2000, seed=0):
 
 
 def show_timeline(S: Session, vid: str, start_s: float = 0.0, max_rows: int = 60, fps: float = 30.0):
-    """realtime デコーダの表示が時間とともに移り変わる様子を出す （デモ用）。✎N = 直前の表示の末尾 N 文字を書き換えた"""
+    """realtime デコーダの表示が時間とともに移り変わる様子を出す（デモ用）。✎N = 直前の表示の末尾 N 文字を書き換えた"""
     d = decode_realtime(S.fac, S.cfg, S.vds[vid].events)
     ups = [u for u in d["ups"] if u.now / fps >= start_s][:max_rows]
     print(f"■ 動画 {vid}: 表示の移り変わり ({start_s:.1f}s 以降の先頭 {len(ups)} 更新。未確定の子音はローマ字のまま表示)")
